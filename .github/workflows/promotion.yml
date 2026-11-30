@@ -14,6 +14,7 @@ permissions:
 jobs:
   source:
     name: Promotion source
+    if: github.repository == 'RunanywhereAI/trnrt'
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:

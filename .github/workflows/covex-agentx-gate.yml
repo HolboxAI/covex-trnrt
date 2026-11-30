@@ -1,0 +1,67 @@
+name: COVEX AgentX gate
+
+# Blocks runtime PRs into main unless they commit a canonical AgentX result JSON + Pareto PNG that beats main's curve.
+# Label non-runtime PRs `no-perf-change` to skip (CONTRIBUTING-COVEX.md).
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: covex-agentx-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  agentx-gate:
+    name: AgentX Pareto gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: pip install matplotlib
+      - name: Record PR number for comment workflow
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          mkdir -p gate-out
+          printf '%s\n' "$PR_NUMBER" > gate-out/pr-number.txt
+      - name: Check AgentX Pareto curve against RunAnywhere baseline
+        id: gate
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          REPO: ${{ github.repository }}
+        run: |
+          python tools/check_agentx_gate.py \
+            --base "$BASE_SHA" \
+            --head "$HEAD_SHA" \
+            --head-ref "$HEAD_REF" \
+            --labels "$LABELS" \
+            --pr-body "$PR_BODY" \
+            --repo "$REPO" \
+            --plot-out gate-out/pr_agentx_curve.png \
+            --comment-out gate-out/pr_comment.md \
+            --step-summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: agentx-gate-output
+          path: gate-out/
+          retention-days: 7
+      - name: Enforce AgentX gate verdict
+        if: steps.gate.outcome != 'success'
+        run: exit 1

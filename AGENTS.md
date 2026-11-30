@@ -64,7 +64,8 @@ Nothing here needs a Trainium device. Device-only work (`docker/check_image.py -
   A message that must survive an unconfigured process (a hang report before exit) uses `trnrt.log.always`.
 
 - Commit subjects are `<area>: <what changes>`, written as a sentence (`router: answer a malformed body with 400`).
-- Pull requests target `development`. `main` takes promotions of `development` for releases only
+- In `HolboxAI/covex-trnrt`, pull requests target `main` and are gated by the AgentX Pareto curve check
+  ([CONTRIBUTING-COVEX.md](CONTRIBUTING-COVEX.md)); upstream `RunanywhereAI/trnrt` uses `development`
   ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#branches-and-releases)).
 - Docstrings and comments say why, with the measurement or the reference behind a number.
 - Docs and the README use plain, short sentences, with tables over paragraphs. Use relative links; `make lint` checks

@@ -1,3 +1,39 @@
+**COVEX TrnRT** is a fork of [RunanywhereAI/trnrt](https://github.com/RunanywhereAI/trnrt) by [HolboxAI](https://github.com/HolboxAI) focused on pushing **GLM-5.3-Flash** up and right on the [InferenceX AgentX](benchmarks/README.md) Pareto curve on AWS Trainium2 (`trn2.48xlarge`). Only changes verified to beat the baseline curve (`≥ +3%` M tok/$ at matching concurrency, `≤ 2%` regression elsewhere, 5-shot GSM8K `≥ 97.0%`) merge into `main`; everything else stays on feature branches ([CONTRIBUTING-COVEX.md](CONTRIBUTING-COVEX.md)).
+
+## GLM-5.3-Flash AgentX Baseline Curve
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/results-agentx-p90-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/results-agentx-p90-light.png">
+    <img alt="AgentX total tokens per dollar vs P90 interactivity on AWS Capacity Blocks: RunAnywhere TrnRT (trn2, 8 chips) vs H200 and H100" src="docs/assets/results-agentx-p90-dark.png" width="788">
+  </picture>
+</p>
+
+1 engine = 8 Trainium2 chips (`$2.235/chip-hr`, `$17.88/hr` Capacity Block) vs. 8 H200 GPUs (`$6.866/GPU-hr`, `$54.93/hr`), 1 hour per point ([docs/RESULTS.md](docs/RESULTS.md#against-h100-and-h200-inferencex-agentx-and-8k1k)):
+
+| Concurrency | Stock build | Stock TrnRT (P90 tok/s/u, M tok/$) | H200 (P90 tok/s/u, M tok/$) | COVEX `main` | Gain |
+|---|---|---|---|---|---|
+| c1 | `latency-golden` | 66.3, 2.08M | 272, 1.20M | 66.3, 2.08M (baseline) | – |
+| c4 | `latency-golden` | 51.3, 3.60M | 235, 1.90M | 51.3, 3.60M (baseline) | – |
+| c8 | `latency-golden` | 27.6, 5.43M | 168, 3.34M | 27.6, 5.43M (baseline) | – |
+| c16 | `balanced` | 14.2, 6.21M | 87.8, 5.69M | 14.2, 6.21M (baseline) | – |
+| c24 | `throughput` | 11.5, 8.13M | 78.7, 9.38M | 11.5, 8.13M (baseline) | – |
+| c32 | `throughput` | 10.7, 8.01M | 50.1, 9.87M | 10.7, 8.01M (baseline) | – |
+
+Every performance PR commits `benchmarks/results/<date>-<slug>.json` and `.png`; CI renders the overlay curve with [`tools/plot_agentx_curve.py`](tools/plot_agentx_curve.py), posts it on the PR, and rejects the PR if it does not beat `main`.
+
+## Open Optimization Tracks
+
+- **EP=8×TP=4 MoE + Q=3 MTP verify at c12–c32 (`feat/ep8-mtp-verify-q3`):** Stock turns MTP off above c8 (`tp32_pb` hits the 512 moving-dimension limit above 32 rows and reloads weights per `(token, expert)` pair). Fix the SDK 2.32 `NCC_IIGCA117` AP partition conflict in `moe_ep_fp8` (36 local experts, `Is=512`), wire `kda_verify_q3` + `dsa_verify_union_q3` in `trnrt/models/hybrid.py`, and add `max_running=24/32` seats. Gate A bar: a 72-row EP verify+draft step must run in `≤ 1.47×` stock's 24-row `Q=1` step at real acceptance (`AL=2.20`) or `≤ 1.68×` at InferenceX golden acceptance (`AL=2.519`).
+- **4K cold prefill latency (`717 ms` / `5,713 tok/s` → `≤ 400 ms`):** Uncached prompt tokens take ~40–55% of engine wall time at c24–c32. Fix the FX→HLO `xla/shape.h:848` failure on `moe_ep_fp8_prefill_kernel`, cut 4K chunked KDA/DSA prefill overhead, and overlap host-DRAM state restore with compute.
+- **Host prefix-cache scheduling & checkpoint policy (`feat/marconi-lpm-tlru`):** Stock `throughput` already enables `save-once` (`16 GiB/rank`) and `state_ckpt_mid_export`. Benchmark LPM admission + TLRU eviction + `18–24 GiB/rank` host arena + strided KDA checkpoint spacing at c16–c32 (no `.neff` recompile) to measure and raise prefix-hit rate (`≥ 95%`).
+- **Type-A half-layer EP MoE shell (`ep_ffn_half`, after EP verify serves):** Unfused XLA `mhc_pre`, router, and FP8 shared expert add `80–150 µs/layer` (`3.5–6.3 ms/step` across 42 MoE layers). Fold router + shared expert + `mhc_pre` into `moe_ep_fp8` while keeping AllReduces external.
+- **Higher speculative acceptance (`spec_k=3` / EAGLE, `AL > 3.0`):** Stock c1–c8 already runs fused half/whole-layer megakernels with MTP `k=2` (`85%` HBM + TensorE/VectorE bound); longer draft acceptance is the main lever for c1–c8 tok/s/user.
+- **Measured dead ends (do not repeat):** Cross-AllReduce persistent SBUF megakernels (`mk_kda_moe_w32_gate`: `+1.65%` best cell, `0.89×–1.01×` range, `all_pass=false`) and `TP=32` `ffn_half_dedupe` (`7–16%` slower than `ffn_half_pb` at `T=24–42` due to `Is=64` systolic under-utilization).
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
