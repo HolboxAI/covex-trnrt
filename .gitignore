@@ -17,5 +17,6 @@ compiler_workdir/
 /var/
 # Local benchmark output
 /out/
+reports/
 *.log
 .env

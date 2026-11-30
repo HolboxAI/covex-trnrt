@@ -1,0 +1,113 @@
+name: COVEX AgentX PR comment
+
+# Posts or updates the sticky AgentX Pareto curve comment on PRs after "COVEX AgentX gate" completes.
+# Runs from the default branch with no PR code checked out or executed (same safety model as pr-labels.yml).
+
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] checks out only default-branch gate script; runs no PR code
+    workflows: ["COVEX AgentX gate"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  comment:
+    name: Post Pareto curve comment
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agentx-gate-output
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            pyproject.toml
+            tools/check_agentx_gate.py
+            tools/plot_agentx_curve.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Render and post verified PR comment from default-branch scorer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          n=$(tr -d '[:space:]' < pr-number.txt)
+          printf '%s' "$n" | grep -Eqx '[0-9]{1,7}' || { echo "::error::not a PR number"; exit 1; }
+          pr_json=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$n")
+          head=$(printf '%s' "$pr_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["head"]["sha"])')
+          if [ "$head" != "$HEAD_SHA" ]; then
+            echo "::notice::PR #$n head $head != $HEAD_SHA; skipping stale comment"
+            exit 0
+          fi
+          labels=$(printf '%s' "$pr_json" | python3 -c 'import json,sys; print(",".join(x["name"] for x in json.load(sys.stdin).get("labels", [])))')
+          if printf ',%s,' "$labels" | grep -q ',no-perf-change,'; then
+            echo "PR #$n has no-perf-change; skipping benchmark comment."
+            exit 0
+          fi
+          files_json=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$n/files?per_page=100")
+          export FILES_JSON="$files_json" PR_JSON="$pr_json"
+          python3 - <<'PY'
+          import base64, json, os, pathlib, subprocess
+          files = json.loads(os.environ["FILES_JSON"])
+          pr = json.loads(os.environ["PR_JSON"])
+          repo = os.environ["GITHUB_REPOSITORY"]
+          head_repo = pr["head"]["repo"]["full_name"]
+          head_sha = pr["head"]["sha"]
+          rels = [f["filename"] for f in files if f["filename"].startswith("benchmarks/results/") and f["filename"].endswith(".json") and f["status"] != "removed"]
+          pngs = {f["filename"] for f in files if f["filename"].startswith("benchmarks/results/") and f["filename"].endswith(".png") and f["status"] != "removed"}
+          out = pathlib.Path("verified_comment.md")
+          if not rels:
+              out.write_text(
+                  "<!-- covex-agentx-gate -->\n"
+                  "### COVEX AgentX Pareto Gate: **REJECTED — Missing Benchmark Results**\n\n"
+                  "Add `benchmarks/results/<YYYY-MM-DD>-<slug>.json` and `.png` proving a `>= +3%` win over the "
+                  "RunAnywhere AgentX curve, or apply the `no-perf-change` label (`CONTRIBUTING-COVEX.md`).\n"
+              )
+          else:
+              rel = rels[-1]
+              blob = subprocess.check_output(["gh", "api", f"repos/{head_repo}/contents/{rel}?ref={head_sha}"], text=True)
+              raw = base64.b64decode(json.loads(blob)["content"]).decode("utf-8")
+              local_json = pathlib.Path(rel)
+              local_json.parent.mkdir(parents=True, exist_ok=True)
+              local_json.write_text(raw, encoding="utf-8")
+              png_rel = rel.removesuffix(".json") + ".png"
+              if png_rel in pngs:
+                  pathlib.Path(png_rel).write_bytes(b"png")
+              subprocess.run(
+                  [
+                      "python3",
+                      "tools/check_agentx_gate.py",
+                      "--results",
+                      rel,
+                      "--repo",
+                      head_repo,
+                      "--head",
+                      head_sha,
+                      "--comment-out",
+                      str(out),
+                  ],
+                  check=False,
+              )
+          txt = out.read_text(encoding="utf-8") + f"\n<sub>Gate workflow run & curve artifact: {os.environ['RUN_URL']}</sub>\n"
+          out.write_text(txt, encoding="utf-8")
+          existing = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/issues/{pr['number']}/comments?per_page=100"], text=True))
+          cid = next((c["id"] for c in existing if "<!-- covex-agentx-gate -->" in (c.get("body") or "")), None)
+          payload = json.dumps({"body": txt}).encode("utf-8")
+          if cid is not None:
+              subprocess.run(["gh", "api", "-X", "PATCH", f"repos/{repo}/issues/comments/{cid}", "--input", "-"], input=payload, check=True)
+          else:
+              subprocess.run(["gh", "api", "-X", "POST", f"repos/{repo}/issues/{pr['number']}/comments", "--input", "-"], input=payload, check=True)
+          PY
