@@ -18,6 +18,8 @@ a few floats per sequence instead of a vocab-sized row.
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -50,6 +52,39 @@ def moe_inter_per_rank(cfg: ModelConfig, tp: int, quantized: bool) -> int:
     if I % tp:
         raise ValueError(f"tp={tp} does not divide moe_intermediate_size {I}")
     return I // tp
+
+
+# COVEX expert parallelism (models/hybrid.py _moe_ep, kernels/moe_ep_fp8.py): the tensor-parallel ranks in MOE_EP_ENV
+# groups of tp / groups consecutive ranks; a group holds num_experts / groups whole experts, their intermediate rows
+# split over the group's ranks. 1 (the default, unset) is the served layout: every expert on every rank, 1 / tp of its
+# rows. Read from the environment, which every rank's process inherits, so no engine argument changes.
+MOE_EP_ENV = "TRNRT_MOE_EP_GROUPS"
+# The expert-parallel kernel's packed tensors on a layer, as ep_<name> (DecoderLayer.pack_ep_experts). A module
+# constant: the piecewise graphs run on a _LayerView, which carries a layer's instance attributes only.
+EP_BLOBS = ("wg", "wu", "wd", "sg", "su", "sd")
+
+
+def moe_ep_groups() -> int:
+    """The expert-parallel group count (MOE_EP_ENV); 1: off."""
+    v = os.environ.get(MOE_EP_ENV, "").strip()
+    g = int(v) if v else 1
+    if g < 1:
+        raise ValueError(f"{MOE_EP_ENV}={v!r}: a positive group count")
+    return g
+
+
+def moe_ep_layout(cfg: ModelConfig, tp: int, tp_rank: int, groups: int) -> tuple[int, int, int, int, int]:
+    """(E_loc, tp_in, I_rank, ep_id, in_rank) of rank tp_rank under `groups` expert-parallel groups: the experts
+    [ep_id E_loc, (ep_id + 1) E_loc) at rows block in_rank of tp_in blocks of I_rank intermediate rows."""
+    E, I = cfg.num_experts, cfg.moe_intermediate_size
+    if groups < 1 or tp % groups:
+        raise ValueError(f"{groups} expert-parallel groups do not divide tp={tp}")
+    tp_in = tp // groups
+    if E % groups:
+        raise ValueError(f"{groups} expert-parallel groups do not divide the {E} experts")
+    if I % tp_in:
+        raise ValueError(f"tp / groups = {tp_in} does not divide moe_intermediate_size {I}")
+    return E // groups, tp_in, I // tp_in, tp_rank // tp_in, tp_rank % tp_in
 
 
 def kv_heads_per_rank(num_kv_heads: int, tp: int) -> int:
@@ -196,9 +231,18 @@ class DecoderLayer(nn.Module):
         self.moe_tiles = False  # ... in kernels/moe_dedupe.py's tile-scale layout
         self.pack_moe = False  # the loader packs them (an NKI moe_kernel)
         self.pack_tiles = False  # ... into the tile-scale layout
+        self.moe_ep_groups = 1  # expert-parallel groups (moe_ep_layout); 1: every expert on this rank
+        self.pack_ep = self.ep_packed = False  # the loader packs the local experts for kernels/moe_ep_fp8.py; done
         if moe:
-            E = cfg.num_experts
-            Im = moe_inter_per_rank(cfg, tp, keep_fp8)
+            E = n_exp = cfg.num_experts  # the router scores all E; n_exp experts' weights are on this rank
+            ep = moe_ep_groups()
+            if ep > 1:  # this rank's E / groups whole experts at I / (tp / groups) rows, not E at I / tp
+                # _ep_e0 / _ep_rank differ by rank, so they are private: layer_kind keys a piecewise graph on a
+                # layer's public attributes, and every rank must give the same key (the loader alone reads them).
+                n_exp, self.ep_tp, Im, ep_id, self._ep_rank = moe_ep_layout(cfg, tp, tp_rank, ep)
+                self.moe_ep_groups, self.ep_E_loc, self._ep_e0 = ep, n_exp, ep_id * n_exp
+            else:
+                Im = moe_inter_per_rank(cfg, tp, keep_fp8)
             # Shared experts: a dense MLP beside the routed experts (intermediate moe_intermediate_size *
             # n_shared_experts), sharded like the dense MLP.
             if (cfg.moe_intermediate_size * cfg.n_shared_experts) % tp:
@@ -212,12 +256,21 @@ class DecoderLayer(nn.Module):
             self.router = p(E, H)
             self.router_bias = (nn.Parameter(torch.empty(E, dtype=torch.float32), requires_grad=False)
                                 if cfg.router_bias else None)
-            lin("w_gu", "mlp.experts", E, 2 * Im, H, expert=True)  # per expert: gate rows, then up
+            lin("w_gu", "mlp.experts", n_exp, 2 * Im, H, expert=True)  # per expert: gate rows, then up
             # Stored [E, Im, H] (input dim first): dequantizing [E, H, Im] with its 64-wide inner dim took
             # 11.4 ms for 32 experts on trn1 against 0.35 ms transposed.
             self.down_t = True
-            lin("w_down", "mlp.experts", E, H, Im, expert=True, transposed=self.down_t)
-            if moe_kernel == "nki":
+            lin("w_down", "mlp.experts", n_exp, H, Im, expert=True, transposed=self.down_t)
+            if moe_kernel == "nki" and ep > 1:
+                # The expert-parallel kernel's layout (kernels/moe_ep_fp8.py pack_ep_fp8), packed after loading: FP8
+                # experts with 128 x 128 block scales, the rank's rows a multiple of 128 per LNC program. None of the
+                # tensor-parallel MoE kernels' blobs (moe_dedupe, moe_half): they need 2 Im = 128.
+                if self.w_gu_scale is None or self.w_down_scale is None or Im % 128:
+                    raise ValueError(f"layer {index}: expert parallelism on the device needs FP8 experts with block "
+                                     f"scales and moe_intermediate / (tp / groups) a multiple of 128; have Im={Im}, "
+                                     f"w_gu {self.w_gu.dtype}")
+                self.pack_ep = True
+            elif moe_kernel == "nki":
                 from ..kernels import moe_dedupe
 
                 if not moe_dedupe.supports(self.w_gu, self.w_gu_scale, self.w_down, self.w_down_scale, self.down_t):
@@ -245,6 +298,21 @@ class DecoderLayer(nn.Module):
         self.plain = plain
         if not plain:
             _hybrid.init_layer(self, cfg, spec, index, tp, p)  # the hyper-connection streams' parameters
+
+    def pack_ep_experts(self, npg: int = 2) -> None:
+        """Replace this rank's local experts w_gu, w_gu_scale, w_down, w_down_scale (filled, on the host) by the
+        expert-parallel kernel's six tensors ep_wg ... ep_sd (kernels/moe_ep_fp8.py pack_ep_fp8, npg LNC programs).
+        models/hybrid.py _moe_ep reads them on the device; the host reference needs the unpacked weights, so a CPU
+        model is not packed (pack_ep is set for an NKI moe_kernel only)."""
+        from ..kernels import moe_ep_fp8 as EP
+
+        packed = EP.pack_ep_fp8(self.w_gu.data, self.w_gu_scale.data, self.w_down.data, self.w_down_scale.data,
+                                npg=npg, down_t=self.down_t)
+        for k in EP_BLOBS:
+            setattr(self, "ep_" + k, nn.Parameter(packed[k], requires_grad=False))
+        for n in ("w_gu", "w_gu_scale", "w_down", "w_down_scale"):
+            setattr(self, n, None)
+        self.ep_packed = True
 
     def pack_experts(self) -> None:
         """Replace w_gu, w_gu_scale, w_down, w_down_scale (filled, on the host) by w_blob, the layout of
@@ -311,7 +379,15 @@ class DecoderForCausalLM(nn.Module):
         # Sequence-parallel prefill streams (see above).
         self.prefill_sp = tp_size > 1
         self.rank_buffers()
-        self.moe_inter = moe_inter_per_rank(cfg, tp_size, keep_fp8)
+        self.moe_ep_groups = moe_ep_groups() if cfg.num_experts else 1
+        # (_sp_gather_kernel_ok's flag: with expert-parallel experts the world row gather may be the NKI all_gather)
+        self.moe_ep = self.moe_ep_groups > 1
+        if self.moe_ep_groups > 1:  # COVEX expert parallelism: this rank's whole experts (moe_ep_layout)
+            self.ep_E_loc, _, self.moe_inter, ep_id, _ = moe_ep_layout(cfg, tp_size, tp_rank, self.moe_ep_groups)
+            self.ep_e0 = ep_id * self.ep_E_loc
+            self.rank_buffers()  # (again: ep_start_t, which needs ep_e0)
+        else:
+            self.moe_inter = moe_inter_per_rank(cfg, tp_size, keep_fp8)
         specs = layer_specs(cfg)
         self.vocab_parallel = vocab_parallel and tp_size > 1
         V = cfg.vocab_size
@@ -383,6 +459,11 @@ class DecoderForCausalLM(nn.Module):
             self.register_buffer("sp_index", torch.tensor([self.tp_rank], dtype=torch.int64, device="cpu").to(device),
                                  persistent=False)
             self.register_buffer("sp_onehot", sp_onehot.to(device), persistent=False)
+        if getattr(self, "moe_ep_groups", 1) > 1:
+            # The first expert this rank holds (expert parallelism): a 1-element 1-D tensor for the same reason, so
+            # the 32 ranks of 8 groups trace one graph without 0-D scalar lowering issues.
+            self.register_buffer("ep_start_t", torch.tensor([self.ep_e0], dtype=torch.int64, device="cpu").to(device),
+                                 persistent=False)
         if getattr(self, "long_dsa", False) and self.attn_tp > 1:
             # Long-context DSA prefill (models/mla.py _long_prefill_select): this rank's block of a chunk's queries
             # within its attention group, as an index [1] and an fp32 one-hot [attn_tp] row (fp32: the gathered

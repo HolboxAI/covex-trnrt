@@ -282,6 +282,10 @@ def _load_decoder(model: DecoderForCausalLM, path: str, dtype: torch.dtype, fp8_
                     _assign(layer.shared_down, layer.shared_down_scale, w, sc, dtype, blk, fp8_max)
                 if layer.pack_moe:
                     layer.pack_experts()
+                if getattr(layer, "pack_ep", False):  # COVEX expert parallelism: the local experts' kernel layout
+                    from .. import platform
+
+                    layer.pack_ep_experts(npg=platform.nki_grid())
                 if getattr(layer, "mh_blob_bf16", None) is not None:  # the decode FFN half's blobs
                     from ..kernels import moe_half
 
@@ -318,6 +322,9 @@ def _load_experts(layer, ck: _Checkpoint, pre: str, cfg: ModelConfig, r: int, n:
         layer.router_bias.data.copy_(ck.get(pre + nm["router_bias"]).float())
     m = pre + "mlp.experts."
     bk = cfg.quant_expert_block
+    if getattr(layer, "moe_ep_groups", 1) > 1:
+        _load_experts_ep(layer, ck, m, I, dtype, bk, fp8_max)
+        return
     if m + "gate_up_proj" in ck:
         gu = ck.get(m + "gate_up_proj")
         _assign_experts(layer, torch.cat([gu[:, sl], gu[:, I:][:, sl]], dim=1), None,
@@ -331,6 +338,31 @@ def _load_experts(layer, ck: _Checkpoint, pre: str, cfg: ModelConfig, r: int, n:
         _assign(_Row(layer.w_gu, e), _Row(layer.w_gu_scale, e) if layer.w_gu_scale is not None else None,
                 torch.cat([g, u]), gus, dtype, bk, fp8_max)
         _assign(*_down(layer, e), d, ds, dtype, bk, fp8_max)
+
+
+def _load_experts_ep(layer, ck: _Checkpoint, m: str, I: int, dtype, bk: int, fp8_max: float) -> None:
+    """Expert parallelism (models/decoder.py moe_ep_layout): this rank's whole experts [_ep_e0, _ep_e0 + ep_E_loc), at
+    its block _ep_rank of ep_tp blocks of their intermediate rows, into the layer's local [ep_E_loc, ...] weights.
+    A quantized weight is fitted onto e4m3 max per 128-row group (fit_e4m3_max's row_group), which keeps the 128 x 128
+    block scales constant over each block, as kernels/moe_ep_fp8.py's packing needs."""
+    e0, n = layer._ep_e0, layer.ep_E_loc
+    sl = _part(I, layer._ep_rank, layer.ep_tp)
+    rg = bk if layer.w_gu_scale is not None else None
+    if m + "gate_up_proj" in ck:
+        es = slice(e0, e0 + n)
+        gu = ck.get(m + "gate_up_proj", es)
+        _assign_experts(layer, torch.cat([gu[:, sl], gu[:, I:][:, sl]], dim=1), None,
+                        ck.get(m + "down_proj", es)[:, :, sl], None, dtype, bk, fp8_max, rg)
+        return
+    for j in range(n):
+        e = e0 + j
+        g, gs = ck.linear(f"{m}{e}.gate_proj", sl, block=bk)
+        u, us = ck.linear(f"{m}{e}.up_proj", sl, block=bk)
+        d, ds = ck.linear(f"{m}{e}.down_proj", cols=sl, block=bk)
+        gus = torch.cat([gs, us]) if gs is not None else None
+        _assign(_Row(layer.w_gu, j), _Row(layer.w_gu_scale, j) if layer.w_gu_scale is not None else None,
+                torch.cat([g, u]), gus, dtype, bk, fp8_max, rg)
+        _assign(*_down(layer, j), d, ds, dtype, bk, fp8_max, rg)
 
 
 class _Row:

@@ -177,9 +177,16 @@ def set_decode_routes(cfg: EngineConfig) -> None:
     from ..models import decoder, hybrid, mla
 
     hybrid.KDA_SHELL_MAXB = int(cfg.kda_shell_max_rows)
+    hybrid.KDA_SHELL_VERIFY = int(cfg.kda_shell_verify_max_q)
     hybrid.MOE_HALF_BELOW = int(cfg.ffn_half_below)
+    hybrid.MOE_HALF_DEDUPE_FROM = int(cfg.ffn_half_dedupe_from)
+    hybrid.MOE_HALF_DEDUPE_LANES = int(cfg.ffn_half_dedupe_lanes)
+    hybrid.MOE_HALF_DEDUPE_RSPLIT = int(cfg.ffn_half_dedupe_rsplit)
+    hybrid.KDA_WHOLE_LAYER = bool(cfg.kda_whole_layer)
+    hybrid.KDA_WHOLE_CC_SBUF = bool(cfg.kda_whole_cc_sbuf)
     mla.LAYER_MK_MAXB = int(cfg.dsa_layer_max_rows)
     mla.CP_INDEX_ROWS = int(cfg.dsa_index_rows)
+    mla.CP_LOCAL_F = int(cfg.dsa_cp_local_f)
     sp_gather.MODE = cfg.sp_gather
     sp_gather.TP_EXPERTS = cfg.sp_gather_tp_experts
     dsa_satwf.SEL2G = cfg.dsa_sel2g

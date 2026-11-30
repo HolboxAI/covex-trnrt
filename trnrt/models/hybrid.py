@@ -51,7 +51,7 @@ from torch import nn
 from ..kernels import dense_half as _DH
 from ..kernels import shell as SH
 from .config import LinearSpec
-from .decoder import rms_norm
+from .decoder import EP_BLOBS, rms_norm
 
 ARCHITECTURES = ("Glm5NextForConditionalGeneration",)
 
@@ -211,6 +211,17 @@ def defers(model, layer, nxt, h, positions, table, bias, state_slot) -> bool:
 # engine's --ffn-half-below (EngineConfig.ffn_half_below, set by engine.build_shard; 16 here and under --preset
 # batch8, 17 served).
 MOE_HALF_BELOW = 16
+# Opt-in COVEX deduplicated FFN-half route for MoE decode/verify batches up to 128 tokens (0: off).
+MOE_HALF_DEDUPE_FROM = 0
+MOE_HALF_DEDUPE_LANES = 0
+MOE_HALF_DEDUPE_RSPLIT = 0
+KDA_WHOLE_LAYER = False
+KDA_WHOLE_CC_SBUF = False
+
+
+def ffn_half_dedupe_takes(layer, T: int) -> bool:
+    """Whether an MoE decode/verify call of T rows dispatches to kernels/ffn_half_dedupe.py."""
+    return bool(MOE_HALF_DEDUPE_FROM > 0 and getattr(layer, "moe", False) and MOE_HALF_DEDUPE_FROM <= T <= 128)
 # A decode MoE block that is not inside the FFN half's call (_mlp: the plain MTP layer's) runs as moe_half's kernel below
 # MOE_HALF_BELOW rows.
 MOE_HALF = True
@@ -223,6 +234,8 @@ def ffn_half_takes(model, layer, streams, dec: bool, sp: bool) -> bool:
     the dense half's blob. On the host only with SHELL_HOST (tests: the emulations need no blobs). streams: any tensor
     with the call's rows and device."""
     if not (dec and not sp and streams.shape[0] < MOE_HALF_BELOW):
+        return False
+    if getattr(layer, "moe_ep_groups", 1) > 1:  # expert parallelism: the FFN block is _mlp's (_moe_ep), not this call
         return False
     if getattr(layer, "moe", False):
         blob = "mh_blob_bf16"
@@ -479,11 +492,59 @@ def _moe_clamped(model, layer, x: torch.Tensor, limit: float, route=None) -> tor
     return torch.einsum("eth,te->th", ye, w)
 
 
+# COVEX hooks for the grouped verify kernels (kernels/kda_verify_q3.py, kernels/dsa_verify_union_q3.py), which are not
+# in this tree yet: nothing reads these two flags until those kernels' wrappers do.
+USE_KDA_VERIFY_Q3 = False
+USE_DSA_UNION_Q3 = False
+
+
+def _moe_ep(model, layer, x: torch.Tensor, limit: float | None, route=None) -> torch.Tensor:
+    """COVEX expert parallelism (models/decoder.py moe_ep_layout): this rank's part of the routed experts' output for
+    x [T, H], which every rank holds: only the (token, expert) pairs routed to its ep_E_loc local experts, over its
+    block of their intermediate rows. The sum over the world (_mlp's _out_reduce, with the shared expert's partials)
+    is the routed output: no all-to-all, the same one all-reduce as the tensor-parallel layout. route: _moe_clamped's.
+
+    On the device a packed layer runs kernels/moe_ep_fp8.py (decode and prefill rows alike, 128 rows a call); the
+    host reference below is the same sum in XLA ops, on the unpacked local weights."""
+    topv, topi = model._route(layer, x) if route is None else route
+    n = layer.ep_E_loc
+    if getattr(layer, "ep_packed", False):  # packed for an NKI moe_kernel only (DecoderLayer.pack_ep): the device
+        from ..kernels import moe_ep_fp8 as EP
+
+        if limit is None:
+            raise NotImplementedError("the expert-parallel kernel is the clamped SwiGLU's (hybrid.swiglu_limit)")
+        slot_e, slot_w = EP.build_active_slots(topi, topv, model.ep_start_t, n)
+        packed = {k: getattr(layer, "ep_" + k) for k in EP_BLOBS}
+        # The prefill kernel's 128-token blocks: an expert with t tokens takes ceil(t / 128), so over the n local
+        # experts at most ceil(T k / 128) + n (every pair local), and never more than n ceil(T / 128). Without the
+        # bound the kernel sizes its output for the latter: 1,152 blocks (2.4 GiB) for a 4,096-token chunk, not 292.
+        T, k = x.shape[0], model.cfg.num_experts_per_tok
+        blocks = min(n * -(-T // 128), -(-T * k // 128) + n)
+        return EP.run_ep_fp8(x, slot_e, slot_w, packed, limit=float(limit), skip_mode=1, max_blocks=blocks)
+    T, Im = x.shape[0], model.moe_inter
+    # w [T, n]: token t's routing weight for local expert e, 0 where it was not chosen (or is another rank's).
+    local = topi - model.ep_start_t.to(topi.dtype)
+    hit = (local >= 0) & (local < n)
+    w = torch.zeros(T, n + 1, dtype=model.dtype, device=x.device).scatter_add(
+        1, torch.where(hit, local, torch.full_like(local, n)), topv * hit.to(topv.dtype))[:, :n]
+    gu = torch.einsum("th,eih->eti", x, model._experts(layer, "w_gu"))
+    g, u = gu[..., :Im], gu[..., Im:]
+    if limit is not None:
+        g, u = g.clamp(max=limit), u.clamp(min=-limit, max=limit)
+    ye = torch.einsum("eti,eih->eth", F.silu(g) * u, model._experts(layer, "w_down"))
+    return torch.einsum("eth,te->th", ye, w)
+
+
 def _mlp(model, layer, x: torch.Tensor, route=None) -> torch.Tensor:
     """The MLP block on its input x [T, H], after its all-reduce; route: _moe_clamped's."""
     lim = model.cfg.hybrid.swiglu_limit
     if not layer.moe:
         return model._out_reduce(_swiglu(model, layer, x, "gate_up", "down", lim))
+    if getattr(layer, "moe_ep_groups", 1) > 1:  # COVEX expert parallelism: the local experts, then the same sum
+        y = _moe_ep(model, layer, x, lim, route)
+        if layer.shared_gate_up is not None:
+            y = y + _swiglu(model, layer, x, "shared_gate_up", "shared_down", lim)
+        return model._out_reduce(y)
     if (MOE_HALF and route is None and getattr(layer, "mh_blob_bf16", None) is not None
             and (x.device.type != "cpu" or SH.HOST_SIM) and x.shape[0] < MOE_HALF_BELOW):
         # A decode MoE block outside the FFN half's call (the plain MTP layer's: the hyper-connection layers' decode
@@ -532,14 +593,29 @@ def layer(model, layer, h, positions, slot_mapping, table, bias, state_slot=None
 
         T = streams.shape[0]
         if fh:  # asked only with the FFN half taking (its guard reads ints only: no tensor enters a helper first)
-            from ..kernels import mk_kda_layer as MK
+            if KDA_WHOLE_LAYER and layer.moe:
+                from ..kernels import mk_kda_moe_layer as MKM
 
-            mk = MK.layer_takes(model, layer, T) and layer.moe
-        if mk:  # both halves, with XLA's sums between them, as ffn_half.decode
-            S, post, comb, y = MK.decode_layer_split(model, layer, streams.view(T, hy.hc, H), positions, state_slot,
-                                                     pend=pend, pages=None if table is None else table.shape[-1])
-            # (pend's (post, comb, y) as is: the kernel builds y's slots; pages: the FFN half's ring)
-        else:
+                if MKM.layer_takes(model, layer, T):
+                    S, post, comb, y = MKM.decode_layer(
+                        model,
+                        layer,
+                        streams.view(T, hy.hc, H),
+                        positions,
+                        state_slot,
+                        pend=pend,
+                        pages=None if table is None else table.shape[-1],
+                    )
+                    mk = True
+            if not mk:
+                from ..kernels import mk_kda_layer as MK
+
+                mk = MK.layer_takes(model, layer, T) and layer.moe and not ffn_half_dedupe_takes(layer, T)
+                if mk:  # both halves, with XLA's sums between them, as ffn_half.decode
+                    S, post, comb, y = MK.decode_layer_split(model, layer, streams.view(T, hy.hc, H), positions, state_slot,
+                                                             pend=pend, pages=None if table is None else table.shape[-1])
+                    # (pend's (post, comb, y) as is: the kernel builds y's slots; pages: the FFN half's ring)
+        if not mk:
             call = kda_shell.verify if state_slot.dim() == 2 else kda_shell.decode  # a verify's B Q rows: one call
             S, (post, comb, Y) = call(model, layer, streams.view(T, hy.hc, H), positions, state_slot,
                                       pend=_shell_pend(layer, pend))
@@ -578,10 +654,19 @@ def layer(model, layer, h, positions, slot_mapping, table, bias, state_slot=None
                              rows(lambda x: _mix(model, layer, x, positions, slot_mapping, table, bias, state_slot,
                                                  seq)), dec)
     if fh:  # the attention output's mix, mhc_pre, rms_norm and the FFN half as one call
-        from ..kernels import ffn_half
-
         if not mk:  # (the fused KDA or DSA layer has run the FFN half already)
-            S, post, comb, y = ffn_half.decode(model, layer, S, pend_a, pages=None if table is None else table.shape[-1])
+            if ffn_half_dedupe_takes(layer, S.shape[0]):
+                from ..kernels import ffn_half_dedupe
+
+                S, post, comb, y = ffn_half_dedupe.decode(
+                    model, layer, S, pend_a, pages=None if table is None else table.shape[-1]
+                )
+            else:
+                from ..kernels import ffn_half
+
+                S, post, comb, y = ffn_half.decode(
+                    model, layer, S, pend_a, pages=None if table is None else table.shape[-1]
+                )
         if defer:  # the FFN output's mix left to the next layer's KDA shell call
             return S.reshape(S.shape[0], W), (post, comb, y)
         return mix_out(post, comb, y, S, True)

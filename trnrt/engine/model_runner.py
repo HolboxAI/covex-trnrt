@@ -70,7 +70,7 @@ def fp8_e4m3_max(device: torch.device) -> float:
     return platform.fp8_max(platform.runtime_target())
 
 
-def neuronx_cc_args(kv_dtype: torch.dtype, fp8_weights: bool = False) -> list[str]:
+def neuronx_cc_args(kv_dtype: torch.dtype, fp8_weights: bool = False, *, opt_level: int = 2) -> list[str]:
     """Extra neuronx-cc arguments for every graph.
 
     trn2 FP8 is e4m3 with inf (max 240) and torch has no such dtype, so an fp8 KV cache or FP8 weights are
@@ -79,7 +79,11 @@ def neuronx_cc_args(kv_dtype: torch.dtype, fp8_weights: bool = False) -> list[st
     240 on write, so the cast is exact. trnrt/platform.py adds --logical-nc-config and its own fixed argument set."""
     from .. import platform
 
+    if opt_level not in (2, 3):
+        raise ValueError(f"opt_level={opt_level}: expected 2 or 3")
     args = platform.neuronx_cc_args(platform.runtime_target(), fp8=kv_dtype == torch.float8_e4m3fn or fp8_weights)
+    if opt_level == 3:
+        args = ["-O3" if a == "-O2" else a for a in args]
     return args + list(MODEL_TYPE_ARGS)
 
 
@@ -290,6 +294,13 @@ class LaunchBound:
             self._aliases = {k: e for k, e in self._aliases.items() if e[1] >= self.done and e[0]() is not None}
 
 
+def nki_moe(model) -> bool:
+    """Whether the model's MoE layers run an NKI kernel: packed for the tensor-parallel kernels (DecoderLayer.moe_blob)
+    or for the expert-parallel one (ep_packed, COVEX). Their expert loads are then one DMA per expert whatever the
+    graph holds, so the MoE layers group in a prefill graph like any other (piecewise_groups)."""
+    return any(getattr(l, "moe_blob", False) or getattr(l, "ep_packed", False) for l in model.layers)
+
+
 def _piecewise(model, compile_, moe_group: int, prefill_moe_group: int, compile_verify=None):
     """forward_decode compiled whole, forward_prefill as prep graph -> one graph per run of layers (shared by every
     run with the same kinds) -> post graph, with forward_prefill's signature, and, for a model that speculates,
@@ -300,10 +311,10 @@ def _piecewise(model, compile_, moe_group: int, prefill_moe_group: int, compile_
     A prefill step is compute-bound, so that cost hardly matters there, while a big chunk times many MoE layers in one
     graph does not compile: neuronx-cc refuses a graph past 5M instructions (NCC_EBVF030).
 
-    moe_group / prefill_moe_group: with the NKI MoE kernel (DecoderLayer.moe_blob), runs of up to that many layers of
-    any kind; without it every MoE layer is a run of its own (piecewise_groups)."""
+    moe_group / prefill_moe_group: with an NKI MoE kernel (nki_moe), runs of up to that many layers of any kind;
+    without it every MoE layer is a run of its own (piecewise_groups)."""
     kinds: dict[tuple, object] = {}
-    blob = any(getattr(l, "moe_blob", False) for l in model.layers)
+    blob = nki_moe(model)
 
     def make_plan(mg):
         if blob:
@@ -540,12 +551,12 @@ class ModelRunner:
 
                 be = capture.backend()
             opts = dict(backend=be, fullgraph=True, dynamic=False,
-                        options={"compiler_args": neuronx_cc_args(kv_dtype, fp8_weights)})
+                        options={"compiler_args": neuronx_cc_args(kv_dtype, fp8_weights, opt_level=ecfg.cc_opt_level)})
             compile_ = lambda f: torch.compile(f, **opts)  # noqa: E731
             compile_verify = None
             vargs = verify_cc_args(ecfg)
             if vargs:  # the whole-call verify graph's own compile function: no decode or prefill key moves
-                opts_v = dict(opts, options={"compiler_args": neuronx_cc_args(kv_dtype, fp8_weights) + vargs})
+                opts_v = dict(opts, options={"compiler_args": neuronx_cc_args(kv_dtype, fp8_weights, opt_level=ecfg.cc_opt_level) + vargs})
                 compile_verify = lambda f: torch.compile(f, **opts_v)  # noqa: E731
         else:
             compile_ = lambda f: f  # noqa: E731

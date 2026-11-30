@@ -228,6 +228,15 @@ class EngineConfig:
     dsa_row_classes: str = ""
     dsa_row_classes_cw: bool = False
     dsa_rowsplit_layout: str = ""
+    # -- COVEX opt-in Priority 1/2 routes (default off/128/3, preserving upstream 8b1a3b0 bit-for-bit) --
+    dsa_cp_local_f: int = 128
+    ffn_half_dedupe_from: int = 0
+    ffn_half_dedupe_lanes: int = 0
+    ffn_half_dedupe_rsplit: int = 0
+    kda_shell_verify_max_q: int = 3
+    kda_whole_layer: bool = False
+    kda_whole_cc_sbuf: bool = False
+    cc_opt_level: int = 2
 
     def _check_dsa_routes(self) -> None:
         """The DSA block's checks (__post_init__ runs them last)."""
@@ -272,6 +281,18 @@ class EngineConfig:
                 raise ValueError(f"{name}={getattr(self, name)}: at least 1")
         if self.dsa_index_rows < 0:
             raise ValueError(f"dsa_index_rows={self.dsa_index_rows}: 0 (one call) or more")
+        if self.dsa_cp_local_f < 0:
+            raise ValueError(f"dsa_cp_local_f={self.dsa_cp_local_f}: 0 (exact) or more")
+        if self.ffn_half_dedupe_from < 0:
+            raise ValueError(f"ffn_half_dedupe_from={self.ffn_half_dedupe_from}: 0 (off) or more")
+        if self.ffn_half_dedupe_lanes not in (0, 1, 2, 4, 8, 16):
+            raise ValueError(f"ffn_half_dedupe_lanes={self.ffn_half_dedupe_lanes}: 0 (auto) or in (1, 2, 4, 8, 16)")
+        if self.ffn_half_dedupe_rsplit not in (0, 1, 2):
+            raise ValueError(f"ffn_half_dedupe_rsplit={self.ffn_half_dedupe_rsplit}: in (0, 1, 2)")
+        if self.kda_shell_verify_max_q < 1:
+            raise ValueError(f"kda_shell_verify_max_q={self.kda_shell_verify_max_q}: at least 1")
+        if self.cc_opt_level not in (2, 3):
+            raise ValueError(f"cc_opt_level={self.cc_opt_level}: in (2, 3)")
         if self.sp_gather not in ("xla", "nki"):
             raise ValueError(f"sp_gather={self.sp_gather!r}: 'xla' or 'nki'")
         if self.spec_method not in (None, "mtp"):

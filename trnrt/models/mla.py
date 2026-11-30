@@ -768,19 +768,40 @@ def attention_cp(model, layer, x, positions, slot_mapping, table, ffn=None):
 
             ident = torch.eye(T, dtype=torch.bfloat16, device=q_nope.device)
             if ffn is not None:  # + the world sum and the FFN half (the fused DSA layer); hybrid.layer reads the tuple
-                from ..kernels import dsa_satwf
+                from ..kernels import dsa_satwf, dsa_sel2g, dsa_sel2gc, mhc_front
                 from ..kernels import ffn_half as FH
+                from . import hybrid
 
                 S_, post_a, comb_a = ffn
-                # the graph's page-table width and rows: the FFN half's ring depth follows them (ffn_half.ring_for)
-                blobs, fkw = FH.decode_args(model, layer, S_.shape[1], pages=table.shape[-1], T=S_.shape[0])
-                r_ = dsa_satwf.satwf(q_p, w2.float() * scale, layer.pool_key.view(-1, dsa_shell.PPP * Di), table,
-                                     nloc, positions, q_pre, layer.k_cache, layer.w_uv_t, layer.o_t, ident, keep, A,
-                                     rank, model.tp_size, m.softmax_scale, S=S_, post_a=post_a, comb_a=comb_a,
-                                     blobs=blobs, w_blob=layer.w_blob, ffn=fkw, kp=kp, ns=dsa_decode.NCH * 128,
-                                     nr=SEL2_NR, pf=SEL2_PF, il=1, fz=1, ob=1, pw=1, rp=0, yb=1,
-                                     **({"pq": _mk_pq(T, A)} if _mk_pq(T, A) else {}), cs=SEL2_CS,
-                                     rowgroup=model.attn_rank // A)  # (form W: the rank's row group)
+                sel2g_on = bool(dsa_satwf.SEL2G and dsa_sel2g.takes(table))
+                if (
+                    hybrid.ffn_half_dedupe_takes(layer, S_.shape[0])
+                    and isinstance(comb_a, mhc_front.PendingComb)
+                    and not sel2g_on
+                    and not dsa_sel2gc.LAYOUTS
+                ):
+                    from ..kernels import dsa_satwfc_dedupe
+                    from ..kernels import ffn_half_dedupe as FHD
+
+                    blobs, fkw = FHD.decode_args(model, layer, S_.shape[1], pages=table.shape[-1], T=S_.shape[0])
+                    r_ = dsa_satwfc_dedupe.satwf(
+                        q_p, w2.float() * scale, layer.pool_key.view(-1, dsa_shell.PPP * Di), table, nloc,
+                        positions, q_pre, layer.k_cache, layer.w_uv_t, layer.o_t, ident, keep, A, rank,
+                        model.tp_size, m.softmax_scale, S=S_, post_a=post_a, comb_a=comb_a, blobs=blobs,
+                        w_blob=layer.w_blob, ffn=fkw, kp=kp, ns=dsa_decode.NCH * 128, nr=SEL2_NR, pf=SEL2_PF,
+                        il=1, fz=1, ob=1, pw=1, rp=0, yb=1, **({"pq": _mk_pq(T, A)} if _mk_pq(T, A) else {}),
+                        cs=SEL2_CS, rowgroup=model.attn_rank // A,
+                    )
+                else:
+                    # the graph's page-table width and rows: the FFN half's ring depth follows them (ffn_half.ring_for)
+                    blobs, fkw = FH.decode_args(model, layer, S_.shape[1], pages=table.shape[-1], T=S_.shape[0])
+                    r_ = dsa_satwf.satwf(q_p, w2.float() * scale, layer.pool_key.view(-1, dsa_shell.PPP * Di), table,
+                                         nloc, positions, q_pre, layer.k_cache, layer.w_uv_t, layer.o_t, ident, keep, A,
+                                         rank, model.tp_size, m.softmax_scale, S=S_, post_a=post_a, comb_a=comb_a,
+                                         blobs=blobs, w_blob=layer.w_blob, ffn=fkw, kp=kp, ns=dsa_decode.NCH * 128,
+                                         nr=SEL2_NR, pf=SEL2_PF, il=1, fz=1, ob=1, pw=1, rp=0, yb=1,
+                                         **({"pq": _mk_pq(T, A)} if _mk_pq(T, A) else {}), cs=SEL2_CS,
+                                         rowgroup=model.attn_rank // A)  # (form W: the rank's row group)
                 # fz 1 + ob 1 + pw 1 + rp 0 + yb 1: the measured-exact form of the join, every cross-program hand-off
                 # through outputs or program 0, none through internal shared scratch
                 Sn, post, comb, rp, sp = r_[10:15]
@@ -1004,8 +1025,8 @@ def attention_cp_rows(model, layer, x, positions, slot_mapping, table):
             sel = _dsa_long.cp_merge(vk, every_c, keep, None, Pl * A)  # [n, A, K]
             fail = _local_k_fail(vk, every_val[:, :, K], sel, keep)  # [n], the same on every rank of the row group
             chosen = _cp_chosen(sel, rank, A, n, K)
-        # the failed rows again from every rank's whole keep list (up to nF of them, the first ones)
-        nF = min(CP_LOCAL_F, n)
+        # the failed rows again from every rank's whole keep list (up to nF of them, the first ones; CP_LOCAL_F == 0: all)
+        nF = n if CP_LOCAL_F == 0 else min(CP_LOCAL_F, n)
         fi, nf = _dsa_long.compact(fail.to(torch.float32).view(1, n), nF)
         fi = fi.view(nF)
         live = torch.arange(nF, device=fi.device) < nf.view(())

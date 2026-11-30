@@ -249,6 +249,24 @@ PRESET_ENV: dict[str, dict[str, str]] = {name: {"TRNRT_DMA_HW": "1"} for name in
 _warned: set[str] = set()
 
 
+def covex_build_fields(a: argparse.Namespace) -> dict:
+    """build_fields of the parsed engine arguments `a`, with a --covex-profile's own routes over its base build's
+    (covex_profiles.profile_build_fields; without a profile, or one that names none, exactly build_fields). On a CPU
+    engine the device-only fields stay off (CPU_OFF_FIELDS)."""
+    fields = build_fields(a.preset, a.device)
+    if getattr(a, "covex_profile", None) is not None:
+        from .covex_profiles import profile_build_fields
+
+        over = profile_build_fields(a.covex_profile)
+        unknown = sorted(set(over) - set(fields))
+        if unknown:
+            raise ValueError(f"--covex-profile {a.covex_profile} sets build fields no build has: {unknown}")
+        fields.update(over)
+        if a.device == "cpu":
+            fields.update(CPU_OFF_FIELDS)
+    return fields
+
+
 def band_preset(users: int) -> str:
     """The build for `users` expected users per engine (BANDS)."""
     if users < 1:
@@ -285,7 +303,8 @@ def apply_preset_env(argv: list[str]) -> dict[str, str]:
     value already in the environment wins, as an argument given explicitly wins over a preset's. Refuses when this
     process has imported trnrt.kernels without a value it would set: those modules are bound in the other form.
     Returns the values it set."""
-    want = PRESET_ENV.get(parse_engine_args(argv).preset or "", {})
+    a = parse_engine_args(argv)
+    want = PRESET_ENV.get(a.preset or "", {})
     new = {k: v for k, v in want.items() if k not in os.environ}
     if new and any(m == "trnrt.kernels" or m.startswith("trnrt.kernels.") for m in sys.modules):
         raise RuntimeError(
@@ -293,6 +312,12 @@ def apply_preset_env(argv: list[str]) -> dict[str, str]:
             "it: set it in the environment that starts the process"
         )
     os.environ.update(new)
+    if a.covex_profile is not None:  # a COVEX profile's own (read at model build and cache build, not at import)
+        from .covex_profiles import profile_env
+
+        prof = {k: v for k, v in profile_env(a.covex_profile).items() if k not in os.environ}
+        os.environ.update(prof)
+        new = {**new, **prof}
     return new
 
 
@@ -313,6 +338,16 @@ def add_engine_args(ap: argparse.ArgumentParser) -> None:
         default=None,
         help="the expected concurrent users per engine, for --preset auto (implied by --users): 1-8 latency, 9-16 "
         "balanced, 17 and up throughput",
+    )
+    from .covex_profiles import COVEX_PROFILES
+
+    g.add_argument(
+        "--covex-profile",
+        default=None,
+        choices=tuple(COVEX_PROFILES),
+        help="opt-in COVEX Priority 1/2/3 serving profile (latency, latency-k3, balanced-mtp, throughput-mtp, extreme-mtp, "
+        "ep8-mtp); "
+        "explicit flags override",
     )
     g.add_argument("--model", required=True, help="the checkpoint directory (or a Hugging Face repo id)")
     g.add_argument(
@@ -528,6 +563,57 @@ def add_engine_args(ap: argparse.ArgumentParser) -> None:
         default=(2, 18, 24),
         help="the decode row counts at which a dense MLP layer runs as the XLA graph instead of the dense half's kernel",
     )
+    k.add_argument(
+        "--dsa-cp-local-f",
+        type=_at_least(0),
+        default=128,
+        help="max failed DSA rows re-selected per chunk and CP row group (0: exact for all rows; default: 128)",
+    )
+    k.add_argument(
+        "--ffn-half-dedupe-from",
+        type=_at_least(0),
+        default=0,
+        help="decode/verify MoE FFN-half row count threshold for ffn_half_dedupe (0: off)",
+    )
+    k.add_argument(
+        "--ffn-half-dedupe-lanes",
+        type=int,
+        default=0,
+        choices=[0, 1, 2, 4, 8, 16],
+        help="lanes per expert slot for ffn_half_dedupe (0: auto by token count)",
+    )
+    k.add_argument(
+        "--ffn-half-dedupe-rsplit",
+        type=int,
+        default=0,
+        choices=[0, 1, 2],
+        help="router split mode inside ffn_half_dedupe across LNC pair (0: off, 1: dma, 2: gpsimd_dma)",
+    )
+    k.add_argument(
+        "--kda-shell-verify-max-q",
+        type=_at_least(1),
+        default=3,
+        help="max verify width Q = 1 + spec_k executed inside kda_shell.verify (default: 3; use 4 for spec_k=3)",
+    )
+    k.add_argument(
+        "--kda-whole-layer",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="fuse KDA + attention world all-reduce + MoE FFN into one mk_kda_moe_layer kernel call",
+    )
+    k.add_argument(
+        "--kda-whole-cc-sbuf",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="use direct SBUF sendrecv + ncc.all_reduce inside mk_kda_moe_layer instead of shared-HBM staging",
+    )
+    k.add_argument(
+        "--cc-opt-level",
+        type=int,
+        default=2,
+        choices=[2, 3],
+        help="neuronx-cc optimization level for traced graphs (2: default -O2, 3: -O3)",
+    )
     add_scheduling_args(ap)
     add_host_sampling_args(ap)
 
@@ -684,8 +770,17 @@ def parse_engine_args(argv: list[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="trnrt", allow_abbrev=False)
     add_engine_args(ap)
     a, _ = ap.parse_known_args(argv)  # the server's own arguments (--port, --engines, ...) are not the engine's
-    build = resolve_preset(a.preset, a.users)
-    ap.set_defaults(**PRESETS[build])
+    if a.covex_profile is not None:
+        if a.users is not None:
+            raise SystemExit("--users does not go with --covex-profile")
+        from .covex_profiles import profile_defaults
+
+        base_preset = resolve_preset(a.preset, None) if a.preset is not None else None
+        build, prof_defaults = profile_defaults(a.covex_profile, base_preset)
+        ap.set_defaults(**{**PRESETS[build], **prof_defaults})
+    else:
+        build = resolve_preset(a.preset, a.users)
+        ap.set_defaults(**PRESETS[build])
     a, _ = ap.parse_known_args(argv)
     a.preset = build
     return a
@@ -726,6 +821,14 @@ def engine_config(argv: list[str], core_base: int = 0):
         ffn_half_below=a.ffn_half_below,
         dsa_index_rows=a.dsa_index_rows,
         dense_half_skip_rows=tuple(a.dense_half_skip_rows),
+        dsa_cp_local_f=a.dsa_cp_local_f,
+        ffn_half_dedupe_from=a.ffn_half_dedupe_from,
+        ffn_half_dedupe_lanes=a.ffn_half_dedupe_lanes,
+        ffn_half_dedupe_rsplit=a.ffn_half_dedupe_rsplit,
+        kda_shell_verify_max_q=a.kda_shell_verify_max_q,
+        kda_whole_layer=a.kda_whole_layer,
+        kda_whole_cc_sbuf=a.kda_whole_cc_sbuf,
+        cc_opt_level=a.cc_opt_level,
         sp_gather=a.sp_gather,
         sp_gather_tp_experts=a.sp_gather_tp_experts,
         dsa_sel2g=a.dsa_sel2g,
@@ -751,7 +854,7 @@ def engine_config(argv: list[str], core_base: int = 0):
         structured_outputs=a.structured_outputs,
         penalties=a.penalties,
         penalty_buckets=tuple(a.penalty_buckets),
-        **build_fields(a.preset, a.device),
+        **covex_build_fields(a),
     )
 
 
