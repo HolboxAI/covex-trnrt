@@ -5,6 +5,17 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-30
+
+Three experimental model families next to GLM-5.3-Flash (Qwen3.8-27B, GLM-5.3 and DeepSeek-V4.1-Flash), the recipe
+that reproduces the comparison with H100 and H200, and serving fixes after 0.2.0's review. Rebuild the compile cache.
+The new families are experimental: each matches an upstream reference on CPU on reduced random configurations, and
+none has run on Trainium2 yet ([docs/MODELS.md](docs/MODELS.md)). GLM-5.3-Flash stays the supported model, and its
+code paths are unchanged: the families sit behind a dispatch on `config.json`'s architecture that GLM-5.3-Flash never
+takes. That dispatch is in two traced files, `trnrt/models/config.py` and `trnrt/models/loader.py`, so the device
+check of this release's own commit is owed and has not been run: `tools/graph_equiv.py` against 0.2.0's capture, and
+`docker/check_image.py --device` with each build compiled and served on all 32 ranks.
+
 ### Added
 
 - `benchmarks/`: the recipe behind each published trn2 point, one row per point with the build that serves it and the
@@ -60,9 +71,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
   that can itself match the empty text), and one whose quadratic time has too large a factor (16 times a single
   repeat's for a pattern, 32 for a request's patterns together, counted once for each of its `n` choices, which each
   search every pattern; a capturing group's marks, a conditional group's test and a lookaround's check after a
-  repeat count toward it, as the matcher runs them again at every character the repeat gives back). Some patterns 0.2.0 admitted are now refused with 400, among them `.*` followed by more
-  than about 15 characters, and a lookahead that can match more than one length, such as `\.(?=\s|$)`; a request of
-  more than 32 choices now takes no `stop_regex`. Measured on the host alone (CPython 3.13 on one Apple M3 Max core;
+  repeat count toward it, as the matcher runs them again at every character the repeat gives back). Some patterns
+  0.2.0 admitted are now refused with 400, among them `.*` followed by more than about 15 characters, and a lookahead
+  that can match more than one length, such as `\.(?=\s|$)`; a request of more than 32 choices now takes no
+  `stop_regex`. Measured on the host alone (CPython 3.13 on one Apple M3 Max core;
   no Neuron SDK or model precision is involved), a search over 2048 characters took, across runs: 13 to 21 ms for
   `\w+@` over a run of `a`, a single repeat and the cost's unit; 0.21 to 0.34 s for
   `(?:a|a)(?:a|a)(?:a|a)(?:a|a)\w+@` over a run of `a`, a pattern at the cap of 16

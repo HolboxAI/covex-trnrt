@@ -26,7 +26,8 @@
 
 **TrnRT** is an open inference engine for large language models on AWS Trainium. It serves an OpenAI-compatible API
 from one `trn2.48xlarge`, runs decode as NKI megakernels (about one kernel per layer half), and keeps a prefix cache
-across device and host memory. **GLM-5.3-Flash is the first supported model; more open models are on the way.**
+across device and host memory. **GLM-5.3-Flash is the first supported model. Qwen3.8-27B, GLM-5.3 and DeepSeek-V4.1-Flash are experimental:
+CPU-verified, not yet run on Trainium2.**
 
 How we built it, with the AgentX results: [Serving GLM-5.3-Flash on one Trainium2 box with NKI layer megakernels](https://runanywhere.ai/blog/glm-5-3-flash-trainium2-nki-megakernels).
 
