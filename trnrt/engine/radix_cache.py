@@ -30,6 +30,7 @@ from __future__ import annotations
 import heapq
 import itertools
 import math
+import os
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -79,6 +80,9 @@ class MatchResult:
         return len(self.pages)
 
 
+# The environment's token stride for RadixCache.preserve_strided_ckpts.
+STRIDED_ENV = "TRNRT_PRESERVE_STRIDED_CKPTS"
+
 # The --radix-eviction-policy names. Each policy's own settings (--radix-eviction-policy-config) and their defaults;
 # tlru's have none.
 EVICTION_POLICIES = ("lru", "lfu", "slru", "priority", "tlru")
@@ -120,8 +124,22 @@ class RadixCache:
       end), then plain recency.
     `policy_config` holds the policy's own settings (POLICY_PARAMS); a key the policy does not take is an error."""
 
-    def __init__(self, pool: PagePool, page_size: int, eviction_policy: str = "lru", policy_config: dict | None = None):
+    def __init__(
+        self,
+        pool: PagePool,
+        page_size: int,
+        eviction_policy: str = "lru",
+        policy_config: dict | None = None,
+        preserve_strided_ckpts: int | None = None,
+    ):
         params = policy_params(eviction_policy, policy_config)
+        if preserve_strided_ckpts is None:
+            v = os.environ.get(STRIDED_ENV, "").strip()
+            preserve_strided_ckpts = int(v) if v else 0
+        if preserve_strided_ckpts < 0:
+            raise ValueError(f"preserve_strided_ckpts must be a non-negative token count, not {preserve_strided_ckpts}")
+        self.preserve_strided_ckpts = int(preserve_strided_ckpts)
+        self.num_strided_kept = 0
         self.tel_budget = 0
         if eviction_policy == "tlru":
             self.tel_budget = int(params["threshold"] or 0) - int(params["next_prompt_estimate"] or 0)
@@ -481,13 +499,23 @@ class RadixCache:
         freed = 0
         kept = node is not None and node is not self.root and node.anchor
         a = None if node is None or node is self.root else node.parent
+        # preserve_strided_ckpts: keep one dominated checkpoint every stride tokens above the last kept one so a
+        # branch from an older position resumes at most one stride behind instead of from the path's start.
+        stride = self.preserve_strided_ckpts
+        gap = 0 if a is None or node is None else len(node.key)
         while a is not None and a is not self.root and len(a.children) == 1:
             if a.ckpt is not None and a.lock_ref == 0:
                 if a.anchor and not kept:
-                    kept = True
+                    kept, gap = True, 0
+                elif stride and gap >= stride:
+                    gap = 0
+                    self.num_strided_kept += 1
                 else:
                     self._drop_ckpt(a, offload=True)
                     freed += 1
+            elif a.ckpt is not None:
+                gap = 0
+            gap += len(a.key)
             a = a.parent
         self.num_dominated_freed += freed
         return freed
