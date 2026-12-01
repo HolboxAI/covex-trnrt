@@ -1,0 +1,44 @@
+{
+  "label": "COVEX lpm+tlru+strided-ckpt",
+  "commit": "040739601a9abda4108e7fa90b7978367800f5ce",
+  "pricing": "aws_capacity_block_2.235",
+  "al_mode": "real",
+  "serve_args": "--preset throughput --host-cache-gb 24 --host-cache-save-once --schedule-policy lpm --radix-eviction-policy tlru --radix-eviction-policy-config '{\"threshold\":4096,\"next_prompt_estimate\":2048}' (env: TRNRT_PRESERVE_STRIDED_CKPTS=8192; docker: --cpuset-cpus=0-39,48-87,96-135,144-183)",
+  "same_box_baseline": {
+    "c32": {
+      "p90_tok_s": 10.798,
+      "m_tok_per_dollar": 8.218,
+      "cache_hit_pct": 91.51,
+      "duration_s": 3622.9
+    },
+    "c24": {
+      "p90_tok_s": 11.463,
+      "m_tok_per_dollar": 8.182,
+      "cache_hit_pct": 92.11,
+      "duration_s": 3629.9
+    }
+  },
+  "c24_unshipped_measurement": {
+    "p90_tok_s": 11.274,
+    "m_tok_per_dollar": 8.108,
+    "cache_hit_pct": 91.98,
+    "duration_s": 3626.7,
+    "note": "Tie (-0.90% vs same-box stock, -0.27% vs main); flags recommended for c32 (c > max_running=24) only."
+  },
+  "accuracy": {
+    "gsm8k_em": 0.9757,
+    "gsm8k_flexible_em": 0.975,
+    "problems": 1319,
+    "needle_pass": true
+  },
+  "points": [
+    {
+      "concurrency": 32,
+      "p90_tok_s": 10.829,
+      "m_tok_per_dollar": 8.857,
+      "duration_s": 3625.9,
+      "valid_submission": true,
+      "cache_hit_pct": 92.22
+    }
+  ]
+}

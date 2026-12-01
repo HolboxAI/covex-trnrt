@@ -19,7 +19,7 @@
 | c8 | `latency-golden` | 27.6, 5.43M | 168, 3.34M | 27.6, 5.43M (baseline) | – |
 | c16 | `balanced` | 14.2, 6.21M | 87.8, 5.69M | 14.2, 6.21M (baseline) | – |
 | c24 | `throughput` | 11.5, 8.13M | 78.7, 9.38M | 11.5, 8.13M (baseline) | – |
-| c32 | `throughput` | 10.7, 8.01M | 50.1, 9.87M | 10.7, 8.01M (baseline) | – |
+| c32 | `throughput` + `lpm` / `tlru` / `24G` / `strided=8192` | 10.7, 8.01M | 50.1, 9.87M | 10.8, 8.86M | +7.8% same-box (+10.6% vs `main`) |
 
 Every performance PR commits `benchmarks/results/<date>-<slug>.json` and `.png`; CI renders the overlay curve with [`tools/plot_agentx_curve.py`](tools/plot_agentx_curve.py), posts it on the PR, and rejects the PR if it does not beat `main`.
 
