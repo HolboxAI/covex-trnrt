@@ -1,5 +1,13 @@
 **COVEX TrnRT** is a fork of [RunanywhereAI/trnrt](https://github.com/RunanywhereAI/trnrt) by [HolboxAI](https://github.com/HolboxAI) focused on pushing **GLM-5.3-Flash** up and right on the [InferenceX AgentX](benchmarks/README.md) Pareto curve on AWS Trainium2 (`trn2.48xlarge`). Only changes verified to beat the baseline curve (`≥ +3%` M tok/$ at matching concurrency, `≤ 2%` regression elsewhere, 5-shot GSM8K `≥ 97.0%`) merge into `main`; everything else stays on feature branches ([CONTRIBUTING-COVEX.md](CONTRIBUTING-COVEX.md)).
 
+## Amazon Ergo (`MXFP4`, `TP=64` on `trn2.48xlarge`, Branch `feat/ergo-mxfp4-trn2`)
+
+Experimental `TP=64` (`LNC=2`) NKI kernels and reproducible Gate 2 component timings for **Amazon Ergo** (`Amazon-FMR/Ergo`: `1.1T` total / `55B` active, `H=8192`, `E=256`, `top-8`, `64` layers = `48` sliding-window `W=512` + `16` global NoPE) — full repro commands and metrics in [`docs/ERGO_GATE2.md`](docs/ERGO_GATE2.md) and [`docs/ergo_gate2_v1_results.json`](docs/ergo_gate2_v1_results.json):
+
+| Baseline | `B=1, 8K` Sync / Chained | `B=1, 128K` Sync / Chained | `B=16, 8K` Sync / Chained | Spills | `80 ms / 130 ms` Sync Gate |
+|---|---|---|---|---|---|
+| v1 (`ergo_moe_mxfp4` + `ergo_gqa`) | 257.21 ms / 128.74 ms | 293.62 ms / 165.03 ms | 1,932.72 ms / 1,819.24 ms | `0` SB / `0` PSUM / `0` DRAM | **FAIL** (serving paused) |
+
 ## GLM-5.3-Flash AgentX Baseline Curve
 
 <p align="center">

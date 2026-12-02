@@ -1,0 +1,268 @@
+{
+  "gate": "ergo-gate2-v1",
+  "model": "Amazon-FMR/Ergo",
+  "hardware": {
+    "instance_type": "trn2.48xlarge",
+    "tp_world": 64,
+    "lnc": 2,
+    "container_image": "public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.24.0.1.1.0-neuronx-py313-sdk2.32.0-ubuntu24.04@sha256:be11c204f419a63e2487b2124005156dad091fb9edbfcadf42d81b745e284c12"
+  },
+  "budget_ms": {
+    "b1_8k_sync_max_ms": 80.0,
+    "b16_8k_sync_max_ms": 130.0
+  },
+  "compile": {
+    "mode": "cpu-compile",
+    "backend": "neuron_neff",
+    "entries": [
+      {
+        "key": "3ef31455bf8fb019888dc0e7aee0dd00",
+        "ok": true,
+        "seconds": 55.069913387298584,
+        "returncode": 0,
+        "cpu_seconds": 44.414152,
+        "max_rss_gb": 1.5171470642089844,
+        "peak_tree_rss_gb": 0.7461738586425781,
+        "neff_bytes": 802760,
+        "args": [
+          "--logical-nc-config=2",
+          "--auto-cast=none",
+          "--verbose=35",
+          "-O2",
+          "--internal-backend-options=--enable-verifier=false --enable-nested-dynamic-loop",
+          "--internal-hlo2tensorizer-options=--modular-flow-mac-threshold=10 --experimental-unsafe-fp8e4m3fn-as-fp8e4m3",
+          "--model-type=transformer"
+        ],
+        "error": "",
+        "attempt": 1,
+        "batch": 1,
+        "kv_len": 512,
+        "sb_spills": 0,
+        "psum_score": 0,
+        "dram_demotions": 0,
+        "curbb_max": 9267,
+        "curbb_sum": 18671,
+        "hlo_insts": 128
+      },
+      {
+        "key": "8dc890468e9763d72c6e558a3288fc1b",
+        "ok": true,
+        "seconds": 55.06925582885742,
+        "returncode": 0,
+        "cpu_seconds": 43.710799,
+        "max_rss_gb": 1.5171470642089844,
+        "peak_tree_rss_gb": 0.7716789245605469,
+        "neff_bytes": 853679,
+        "args": [
+          "--logical-nc-config=2",
+          "--auto-cast=none",
+          "--verbose=35",
+          "-O2",
+          "--internal-backend-options=--enable-verifier=false --enable-nested-dynamic-loop",
+          "--internal-hlo2tensorizer-options=--modular-flow-mac-threshold=10 --experimental-unsafe-fp8e4m3fn-as-fp8e4m3",
+          "--model-type=transformer"
+        ],
+        "error": "",
+        "attempt": 1,
+        "batch": 1,
+        "kv_len": 8192,
+        "sb_spills": 0,
+        "psum_score": 0,
+        "dram_demotions": 0,
+        "curbb_max": 9267,
+        "curbb_sum": 20051,
+        "hlo_insts": 128
+      },
+      {
+        "key": "34fbf7c2c89673056527c105b2984949",
+        "ok": true,
+        "seconds": 120.61442446708679,
+        "returncode": 0,
+        "cpu_seconds": 476.908241,
+        "max_rss_gb": 5.725372314453125,
+        "peak_tree_rss_gb": 6.226676940917969,
+        "neff_bytes": 11881402,
+        "args": [
+          "--logical-nc-config=2",
+          "--auto-cast=none",
+          "--verbose=35",
+          "-O2",
+          "--internal-backend-options=--enable-verifier=false --enable-nested-dynamic-loop",
+          "--internal-hlo2tensorizer-options=--modular-flow-mac-threshold=10 --experimental-unsafe-fp8e4m3fn-as-fp8e4m3",
+          "--model-type=transformer"
+        ],
+        "error": "",
+        "attempt": 1,
+        "batch": 16,
+        "kv_len": 512,
+        "sb_spills": 0,
+        "psum_score": 0,
+        "dram_demotions": 0,
+        "curbb_max": 148167,
+        "curbb_sum": 298502,
+        "hlo_insts": 117
+      },
+      {
+        "key": "420587e37612837118b7607be5089d22",
+        "ok": true,
+        "seconds": 127.53409624099731,
+        "returncode": 0,
+        "cpu_seconds": 525.416204,
+        "max_rss_gb": 6.332065582275391,
+        "peak_tree_rss_gb": 6.593997955322266,
+        "neff_bytes": 12658119,
+        "args": [
+          "--logical-nc-config=2",
+          "--auto-cast=none",
+          "--verbose=35",
+          "-O2",
+          "--internal-backend-options=--enable-verifier=false --enable-nested-dynamic-loop",
+          "--internal-hlo2tensorizer-options=--modular-flow-mac-threshold=10 --experimental-unsafe-fp8e4m3fn-as-fp8e4m3",
+          "--model-type=transformer"
+        ],
+        "error": "",
+        "attempt": 1,
+        "batch": 16,
+        "kv_len": 8192,
+        "sb_spills": 0,
+        "psum_score": 0,
+        "dram_demotions": 0,
+        "curbb_max": 148167,
+        "curbb_sum": 320582,
+        "hlo_insts": 117
+      },
+      {
+        "key": "0c0d145d2b50849b64bc50f5f0042530",
+        "ok": true,
+        "seconds": 55.06662058830261,
+        "returncode": 0,
+        "cpu_seconds": 67.375463,
+        "max_rss_gb": 1.5171470642089844,
+        "peak_tree_rss_gb": 0.9849929809570312,
+        "neff_bytes": 1593643,
+        "args": [
+          "--logical-nc-config=2",
+          "--auto-cast=none",
+          "--verbose=35",
+          "-O2",
+          "--internal-backend-options=--enable-verifier=false --enable-nested-dynamic-loop",
+          "--internal-hlo2tensorizer-options=--modular-flow-mac-threshold=10 --experimental-unsafe-fp8e4m3fn-as-fp8e4m3",
+          "--model-type=transformer"
+        ],
+        "error": "",
+        "attempt": 1,
+        "batch": 1,
+        "kv_len": 131072,
+        "sb_spills": 0,
+        "psum_score": 0,
+        "dram_demotions": 0,
+        "curbb_max": 23561,
+        "curbb_sum": 42131,
+        "hlo_insts": 128
+      }
+    ],
+    "status": "artifacts_ready",
+    "spill_status": "zero_spills",
+    "totals": {
+      "sb_spills": 0,
+      "psum_score": 0,
+      "dram_demotions": 0
+    },
+    "cases": [
+      [
+        1,
+        512
+      ],
+      [
+        1,
+        8192
+      ],
+      [
+        16,
+        512
+      ],
+      [
+        16,
+        8192
+      ],
+      [
+        1,
+        131072
+      ]
+    ],
+    "elapsed_s": 232.175
+  },
+  "device": {
+    "mode": "device",
+    "backend": "neuron_neff",
+    "rank": 0,
+    "world": 64,
+    "cases": [
+      [
+        1,
+        512
+      ],
+      [
+        1,
+        8192
+      ],
+      [
+        16,
+        512
+      ],
+      [
+        16,
+        8192
+      ],
+      [
+        1,
+        131072
+      ]
+    ],
+    "chain": 8,
+    "status": "timed",
+    "scope": "cached attention read and MoE with three TP reductions",
+    "completion": "single-call sync and dependent chain sync",
+    "timings": {
+      "b1_kv512": {
+        "median_us": 3971.0,
+        "p90_us": 4085.7,
+        "chained_median_us": 1976.0
+      },
+      "b1_kv8192": {
+        "median_us": 4162.5,
+        "p90_us": 4258.5,
+        "chained_median_us": 2118.3
+      },
+      "b16_kv512": {
+        "median_us": 29928.3,
+        "p90_us": 30052.3,
+        "chained_median_us": 28138.4
+      },
+      "b16_kv8192": {
+        "median_us": 31010.3,
+        "p90_us": 31160.5,
+        "chained_median_us": 29287.1
+      },
+      "b1_kv131072": {
+        "median_us": 6438.2,
+        "p90_us": 6523.1,
+        "chained_median_us": 4386.6
+      }
+    },
+    "component_projection_ms": {
+      "median_us": {
+        "b1_8k": 257.21,
+        "b16_8k": 1932.72,
+        "b1_128k": 293.62
+      },
+      "chained_median_us": {
+        "b1_8k": 128.74,
+        "b16_8k": 1819.24,
+        "b1_128k": 165.03
+      }
+    },
+    "within_component_budget": false,
+    "elapsed_s": 40.611
+  }
+}
