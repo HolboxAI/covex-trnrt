@@ -14,6 +14,7 @@ for bit-accurate unit testing without a Trainium2 host):
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Callable
 
 import torch
@@ -518,6 +519,7 @@ def _run_moe_ffn_body(
     group: list[int],
     *,
     use_nki: bool,
+    gather_hw: int = 1,
     reduce_fn: Callable[[torch.Tensor], torch.Tensor] | None,
 ) -> torch.Tensor:
     bsz, h_dim = h_mid.shape
@@ -544,7 +546,7 @@ def _run_moe_ffn_body(
             blob_u8=blob_u8,
             group=q_sz,
             ring=V2_RING_DEFAULT,
-            gather_hw=1,
+            gather_hw=int(gather_hw),
             rev=MOE_V2_REV,
         )
         partials = from_v2_partials(out_tc, bsz, top_k)
@@ -577,12 +579,14 @@ class ErgoNeuronMoEPrefillFFNChunk(nn.Module):
         tp_world: int = 64,
         *,
         use_nki: bool = True,
+        gather_hw: int = 1,
         reduce_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> None:
         super().__init__()
         self.cfg = cfg
         self.group = list(range(int(tp_world)))
         self.use_nki = bool(use_nki)
+        self.gather_hw = int(gather_hw)
         self.reduce_fn = reduce_fn
 
     def forward(
@@ -614,6 +618,7 @@ class ErgoNeuronMoEPrefillFFNChunk(nn.Module):
             post_ffn_residual_scale,
             self.group,
             use_nki=self.use_nki,
+            gather_hw=self.gather_hw,
             reduce_fn=self.reduce_fn,
         )
 
@@ -628,6 +633,7 @@ class ErgoNeuronMoEDecode(nn.Module):
         *,
         is_local: bool,
         use_nki: bool = True,
+        gather_hw: int = 1,
         reduce_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> None:
         super().__init__()
@@ -636,6 +642,7 @@ class ErgoNeuronMoEDecode(nn.Module):
         self.group = list(range(self.tp_world))
         self.is_local = bool(is_local)
         self.use_nki = bool(use_nki)
+        self.gather_hw = int(gather_hw)
         self.reduce_fn = reduce_fn
         self.attn_scale = float(cfg.head_dim**-0.5)
         if not self.is_local and cfg.global_attention_scale is not None:
@@ -730,6 +737,7 @@ class ErgoNeuronMoEDecode(nn.Module):
             post_ffn_residual_scale,
             self.group,
             use_nki=self.use_nki,
+            gather_hw=self.gather_hw,
             reduce_fn=self.reduce_fn,
         )
 
@@ -766,6 +774,7 @@ class ErgoNeuronRunner:
         device: torch.device,
         backend_fn=None,
         use_nki: bool = True,
+        gather_hw: int = 1,
     ) -> None:
         self.cfg = cfg
         self.tp_world = int(tp_world)
@@ -773,6 +782,7 @@ class ErgoNeuronRunner:
         self.prefill_ffn_chunk = int(prefill_ffn_chunk)
         self.decode_kv_global = int(decode_kv_global)
         self.device = device
+        self.active_layers = len(layer_shards)
         assert_rank_weight_budget(top_level, layer_shards, max_gib=18.5)
 
         def _move_dict(d: dict[str, object]) -> dict[str, object]:
@@ -797,9 +807,15 @@ class ErgoNeuronRunner:
         self.moe_prefill_attn_global_mod = ErgoNeuronMoEPrefillAttn(
             cfg, self.tp_world, is_local=False, use_nki=use_nki
         ).to(device)
-        self.moe_prefill_ffn_mod = ErgoNeuronMoEPrefillFFNChunk(cfg, self.tp_world, use_nki=use_nki).to(device)
-        self.moe_decode_local_mod = ErgoNeuronMoEDecode(cfg, self.tp_world, is_local=True, use_nki=use_nki).to(device)
-        self.moe_decode_global_mod = ErgoNeuronMoEDecode(cfg, self.tp_world, is_local=False, use_nki=use_nki).to(device)
+        self.moe_prefill_ffn_mod = ErgoNeuronMoEPrefillFFNChunk(
+            cfg, self.tp_world, use_nki=use_nki, gather_hw=gather_hw
+        ).to(device)
+        self.moe_decode_local_mod = ErgoNeuronMoEDecode(
+            cfg, self.tp_world, is_local=True, use_nki=use_nki, gather_hw=gather_hw
+        ).to(device)
+        self.moe_decode_global_mod = ErgoNeuronMoEDecode(
+            cfg, self.tp_world, is_local=False, use_nki=use_nki, gather_hw=gather_hw
+        ).to(device)
 
         if backend_fn is not None:
             from trnrt.engine.model_runner import neuronx_cc_args
@@ -836,10 +852,14 @@ class ErgoNeuronRunner:
         device: torch.device,
         backend_fn=None,
         use_nki: bool = True,
+        gather_hw: int = 1,
+        max_layers: int = 0,
+        load_packed_dir: str | Path | None = None,
+        save_packed_dir: str | Path | None = None,
     ) -> ErgoNeuronRunner:
         from .ergo_loader import compute_rank_weight_bytes
 
-        ck = ErgoCheckpoint(model_dir)
+        n_layers = cfg.num_hidden_layers if max_layers <= 0 else min(cfg.num_hidden_layers, int(max_layers))
         max_gib = 18.5
 
         def _move_clean(d: dict[str, object]) -> dict[str, object]:
@@ -849,22 +869,48 @@ class ErgoNeuronRunner:
                 out[k] = v.to(device) if isinstance(v, torch.Tensor) and k != "exact_tiles" else v
             return out
 
-        top_cpu = load_top_level_shard(ck, cfg, rank=rank, tp=tp_world, vocab_parallel=True)
-        total_bytes = compute_rank_weight_bytes(top_cpu, [])
-        if total_bytes / (1024**3) >= max_gib:
-            raise MemoryError(f"Top-level Ergo weight footprint {total_bytes / (1024**3):.3f} GiB >= {max_gib:.3f} GiB")
-        top = _move_clean(top_cpu)
+        packed_in = Path(load_packed_dir) / f"rank_{rank:02d}.pt" if load_packed_dir is not None else None
+        packed_out = Path(save_packed_dir) / f"rank_{rank:02d}.pt" if save_packed_dir is not None else None
 
-        shards: list[dict[str, object]] = []
-        for i in range(cfg.num_hidden_layers):
-            sh_cpu = load_layer_shard(ck, cfg, i, rank=rank, tp=tp_world, pack_v2=True, drop_raw_mxfp4=True)
-            total_bytes += compute_rank_weight_bytes({}, [sh_cpu])
+        if packed_in is not None and packed_in.is_file():
+            loaded = torch.load(str(packed_in), map_location="cpu", weights_only=True)
+            top_cpu = loaded["top"]
+            raw_layers = list(loaded["layers"])[:n_layers]
+            if len(raw_layers) < n_layers:
+                raise ValueError(f"Packed shard {packed_in} has {len(raw_layers)} layers, expected {n_layers}")
+            total_bytes = compute_rank_weight_bytes(top_cpu, raw_layers)
             if total_bytes / (1024**3) >= max_gib:
                 raise MemoryError(
-                    f"Per-rank Ergo weight footprint {total_bytes / (1024**3):.3f} GiB >= {max_gib:.3f} GiB budget "
-                    "(ensure vocab_parallel=True and drop_raw_mxfp4=True)"
+                    f"Packed rank {rank} weight footprint {total_bytes / (1024**3):.3f} GiB >= {max_gib:.3f}"
                 )
-            shards.append(_move_clean(sh_cpu))
+            top = _move_clean(top_cpu)
+            shards = [_move_clean(sh_cpu) for sh_cpu in raw_layers]
+        else:
+            ck = ErgoCheckpoint(model_dir)
+            top_cpu = load_top_level_shard(ck, cfg, rank=rank, tp=tp_world, vocab_parallel=True)
+            total_bytes = compute_rank_weight_bytes(top_cpu, [])
+            if total_bytes / (1024**3) >= max_gib:
+                raise MemoryError(
+                    f"Top-level Ergo weight footprint {total_bytes / (1024**3):.3f} GiB >= {max_gib:.3f} GiB"
+                )
+            save_layers: list[dict[str, object]] = []
+            top_save = dict(top_cpu) if packed_out is not None else None
+            top = _move_clean(top_cpu)
+            shards = []
+            for i in range(n_layers):
+                sh_cpu = load_layer_shard(ck, cfg, i, rank=rank, tp=tp_world, pack_v2=True, drop_raw_mxfp4=True)
+                total_bytes += compute_rank_weight_bytes({}, [sh_cpu])
+                if total_bytes / (1024**3) >= max_gib:
+                    raise MemoryError(
+                        f"Per-rank Ergo weight footprint {total_bytes / (1024**3):.3f} GiB >= {max_gib:.3f} GiB budget "
+                        "(ensure vocab_parallel=True and drop_raw_mxfp4=True)"
+                    )
+                if packed_out is not None:
+                    save_layers.append({k: v for k, v in sh_cpu.items() if k != "exact_tiles"})
+                shards.append(_move_clean(sh_cpu))
+            if packed_out is not None and top_save is not None:
+                packed_out.parent.mkdir(parents=True, exist_ok=True)
+                torch.save({"top": top_save, "layers": save_layers}, str(packed_out))
 
         return cls(
             cfg,
@@ -877,6 +923,7 @@ class ErgoNeuronRunner:
             device=device,
             backend_fn=backend_fn,
             use_nki=use_nki,
+            gather_hw=gather_hw,
         )
 
     @torch.no_grad()
@@ -886,6 +933,9 @@ class ErgoNeuronRunner:
         *,
         max_new_tokens: int = 16,
         timings: dict[str, float] | None = None,
+        dump_hidden_dir: str | Path | None = None,
+        dump_rank: int = 0,
+        dump_layers: set[int] | list[int] | tuple[int, ...] | None = None,
     ) -> list[int]:
         t0 = time.perf_counter()
         real_len = int(prompt_ids.shape[1])
@@ -905,6 +955,11 @@ class ErgoNeuronRunner:
         win_d = win_m.to(self.device)
 
         x = self.embed_mod(padded_ids_d, self.top["tok_embeddings"]).squeeze(0)  # [P, H]
+        want_dump = dump_hidden_dir is not None and dump_rank == 0
+        dump_layer_set = {0, 1, 2, 3} if dump_layers is None else {int(idx) for idx in dump_layers}
+        hidden_dump: dict[str, object] = (
+            {"prompt_ids": prompt_ids.cpu().clone(), "embed": x.cpu()[:real_len].clone()} if want_dump else {}
+        )
         local_win = self.cfg.local_attention_window
         local_blks = local_win // KV_BLOCK
         global_blks = self.decode_kv_global // KV_BLOCK
@@ -919,7 +974,7 @@ class ErgoNeuronRunner:
         local_src_pos = torch.arange(max(0, real_len - local_win), real_len, dtype=torch.long)
         local_dst_pos = local_src_pos % local_win
 
-        for i in range(self.cfg.num_hidden_layers):
+        for i in range(self.active_layers):
             sh = self.layers[i]
             is_local = self.cfg.is_local_layer(i)
             if not self.cfg.is_moe_layer(i):
@@ -1023,12 +1078,27 @@ class ErgoNeuronRunner:
             k_caches.append(kb.to(self.device))
             v_caches.append(vb.to(self.device))
             kv_repack_s += time.perf_counter() - tr0
+            if want_dump and i in dump_layer_set:
+                hidden_dump[f"layer_{i}"] = x.cpu()[:real_len].clone()
 
-        x_last = (
-            x.cpu()[real_len - 1 : real_len].contiguous().to(self.device) if is_neuron else x[real_len - 1 : real_len]
-        )
+        x_last_cpu = x.cpu()[real_len - 1 : real_len].contiguous()
+        x_last = x_last_cpu.to(self.device) if is_neuron else x[real_len - 1 : real_len]
         tok_t, _ = self.head_mod(x_last, self.top["norm"], self.top["output"])
         generated: list[int] = [int(tok_t.cpu().item())]
+        if want_dump:
+            final_norm_cpu = _rms_norm(
+                x_last_cpu, self.top["norm"].cpu(), self.cfg.rms_norm_eps, out_dtype=torch.bfloat16
+            )
+            local_logits_cpu = F.linear(final_norm_cpu, self.top["output"].cpu()).float()
+            hidden_dump["final_hidden_last"] = x_last_cpu.squeeze(0).clone()
+            hidden_dump["final_norm_last"] = final_norm_cpu.squeeze(0).clone()
+            hidden_dump["head_win_tok"] = generated[0]
+            hidden_dump["rank0_local_top_tok"] = int(torch.argmax(local_logits_cpu, dim=-1).item()) + int(
+                self.top["vocab_start"]
+            )
+            dump_out = Path(dump_hidden_dir) / f"hidden_rank{dump_rank:02d}.pt"  # type: ignore[arg-type]
+            dump_out.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(hidden_dump, str(dump_out))
         t_pre = time.perf_counter()
 
         cpu_dev = torch.device("cpu")
@@ -1056,7 +1126,7 @@ class ErgoNeuronRunner:
             ).to(self.device)
             assert glb_mask.shape[1] == global_blks
 
-            for i in range(self.cfg.num_hidden_layers):
+            for i in range(self.active_layers):
                 sh = self.layers[i]
                 is_local = self.cfg.is_local_layer(i)
                 if not self.cfg.is_moe_layer(i):

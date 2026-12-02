@@ -502,3 +502,73 @@ def test_neuron_graph_shells_parity_with_reference(tmp_path: Path):
     assert timings["prefill_ms"] > 0.0
     assert timings["decode_steps"] == 15.0
     assert timings["decode_tok_s"] > 0.0
+
+    packed_dir = tmp_path / "packed_tp1"
+    dump_dir = tmp_path / "hidden_dump"
+    runner_save = ErgoNeuronRunner.from_checkpoint(
+        str(tp1_dir),
+        cfg_tp1,
+        rank=0,
+        tp_world=1,
+        prefill_len=prefill_len,
+        prefill_ffn_chunk=16,
+        decode_kv_global=decode_global,
+        device=torch.device("cpu"),
+        use_nki=False,
+        gather_hw=0,
+        max_layers=2,
+        save_packed_dir=packed_dir,
+    )
+    assert (packed_dir / "rank_00.pt").is_file()
+    gen_saved = runner_save.prefill_and_generate(prompt, max_new_tokens=4)
+
+    runner_load = ErgoNeuronRunner.from_checkpoint(
+        str(tp1_dir),
+        cfg_tp1,
+        rank=0,
+        tp_world=1,
+        prefill_len=prefill_len,
+        prefill_ffn_chunk=16,
+        decode_kv_global=decode_global,
+        device=torch.device("cpu"),
+        use_nki=False,
+        gather_hw=0,
+        max_layers=2,
+        load_packed_dir=packed_dir,
+    )
+    gen_loaded = runner_load.prefill_and_generate(
+        prompt,
+        max_new_tokens=4,
+        dump_hidden_dir=dump_dir,
+        dump_rank=0,
+    )
+    assert gen_loaded == gen_saved
+    dumped = torch.load(dump_dir / "hidden_rank00.pt", map_location="cpu", weights_only=True)
+    for key in (
+        "embed",
+        "layer_0",
+        "layer_1",
+        "final_hidden_last",
+        "final_norm_last",
+        "head_win_tok",
+        "rank0_local_top_tok",
+    ):
+        assert key in dumped
+    assert "layer_2" not in dumped
+
+    from tools.run_ergo_trn2 import _parse_dump_layers
+
+    assert _parse_dump_layers("0-1,3", 4) == {0, 1, 3}
+    assert _parse_dump_layers("all", 4) == {0, 1, 2, 3}
+    dump_sel_dir = tmp_path / "hidden_dump_sel"
+    gen_sel = runner_load.prefill_and_generate(
+        prompt,
+        max_new_tokens=4,
+        dump_hidden_dir=dump_sel_dir,
+        dump_rank=0,
+        dump_layers=[1],
+    )
+    assert gen_sel == gen_saved
+    dumped_sel = torch.load(dump_sel_dir / "hidden_rank00.pt", map_location="cpu", weights_only=True)
+    assert "layer_1" in dumped_sel
+    assert "layer_0" not in dumped_sel

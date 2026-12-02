@@ -113,6 +113,7 @@ def run_cpu_compile(
     decode_kv_global: int,
     compile_workers: int = 0,
     strict_zero_spills: bool = False,
+    gather_hw: int = 1,
 ) -> tuple[int, dict]:
     from trnrt import platform
     from trnrt.compile import cache
@@ -203,7 +204,7 @@ def run_cpu_compile(
     )
     _rec(
         "moe_prefill_ffn_chunk",
-        _comp(ErgoNeuronMoEPrefillFFNChunk(cfg, world_size)),
+        _comp(ErgoNeuronMoEPrefillFFNChunk(cfg, world_size, gather_hw=gather_hw)),
         torch.empty(prefill_ffn_chunk, h, dtype=torch.float32, device=dev),
         *moe_args[7:],
     )
@@ -237,7 +238,7 @@ def run_cpu_compile(
     )
     _rec(
         "moe_decode_local",
-        _comp(ErgoNeuronMoEDecode(cfg, world_size, is_local=True)),
+        _comp(ErgoNeuronMoEDecode(cfg, world_size, is_local=True, gather_hw=gather_hw)),
         xd,
         cos_d,
         sin_d,
@@ -250,7 +251,7 @@ def run_cpu_compile(
     )
     _rec(
         "moe_decode_global",
-        _comp(ErgoNeuronMoEDecode(cfg, world_size, is_local=False)),
+        _comp(ErgoNeuronMoEDecode(cfg, world_size, is_local=False, gather_hw=gather_hw)),
         xd,
         cos_d,
         sin_d,
@@ -399,6 +400,34 @@ def _build_exact_length_ids(
     return filler_ids + base_ids
 
 
+def _parse_dump_layers(spec: str | None, active_layers: int) -> set[int] | None:
+    """Parse --dump-layers specs ('0-3', '0,15,31', 'all') into active layer indices."""
+    if spec is None or not spec.strip():
+        return None
+    text = spec.strip().lower()
+    if text == "all":
+        return set(range(active_layers))
+    layers: set[int] = set()
+    for raw_part in text.split(","):
+        part = raw_part.strip()
+        if not part:
+            raise ValueError(f"Invalid empty layer entry in --dump-layers {spec!r}")
+        if "-" in part:
+            bounds = part.split("-")
+            if len(bounds) != 2 or not bounds[0].strip() or not bounds[1].strip():
+                raise ValueError(f"Invalid layer range {part!r} in --dump-layers {spec!r}")
+            lo, hi = int(bounds[0]), int(bounds[1])
+            if lo > hi or lo < 0 or hi >= active_layers:
+                raise ValueError(f"Layer range {part!r} out of bounds for 0..{active_layers - 1}")
+            layers.update(range(lo, hi + 1))
+        else:
+            idx = int(part)
+            if idx < 0 or idx >= active_layers:
+                raise ValueError(f"Layer index {idx} out of bounds for 0..{active_layers - 1}")
+            layers.add(idx)
+    return layers
+
+
 def run_generate(
     model_dir: Path,
     config_path: Path,
@@ -416,6 +445,13 @@ def run_generate(
     decode_kv_global: int,
     world_size: int,
     cache_dir: Path,
+    gather_hw: int = 1,
+    max_layers: int = 0,
+    dump_hidden_dir: Path | None = None,
+    dump_layers_spec: str | None = None,
+    save_packed_dir: Path | None = None,
+    load_packed_dir: Path | None = None,
+    neuron_explorer_dir: Path | None = None,
 ) -> tuple[int, dict]:
     import torch.distributed as dist
 
@@ -427,6 +463,12 @@ def run_generate(
     rank = int(os.environ["RANK"])
     port = int(os.environ["MASTER_PORT"])
     if use_neuron:
+        if neuron_explorer_dir is not None:
+            exp_rank_dir = neuron_explorer_dir.resolve() / f"rank_{rank:02d}"
+            exp_rank_dir.mkdir(parents=True, exist_ok=True)
+            os.environ["NEURON_RT_INSPECT_ENABLE"] = "1"
+            os.environ["NEURON_RT_INSPECT_DEVICE_PROFILE"] = "session"
+            os.environ["NEURON_RT_INSPECT_OUTPUT_DIR"] = str(exp_rank_dir)
         os.environ["NEURON_LIBTORCH_CACHE_ROOT"] = str(cache_dir.resolve())
         platform.configure_runtime_env()
         tp.neuron_env(rank, port, 0, world=world_size)
@@ -465,6 +507,10 @@ def run_generate(
             device=dev,
             backend_fn=backend_fn,
             use_nki=use_neuron,
+            gather_hw=gather_hw,
+            max_layers=max_layers,
+            load_packed_dir=load_packed_dir,
+            save_packed_dir=save_packed_dir,
         )
         load_s = round(time.perf_counter() - t_load0, 3)
 
@@ -477,11 +523,16 @@ def run_generate(
             torch.tensor([ids], dtype=torch.long),
             max_new_tokens=max_new_tokens,
             timings=timings,
+            dump_hidden_dir=dump_hidden_dir,
+            dump_rank=rank,
+            dump_layers=_parse_dump_layers(dump_layers_spec, runner.active_layers),
         )
         dt = time.perf_counter() - t0
         payload: dict[str, object] = {
             "mode": mode_name,
             "use_nki": use_neuron,
+            "gather_hw": gather_hw,
+            "active_layers": runner.active_layers,
             "load_s": load_s,
             "chat": chat,
             "warmup_runs": warmup_runs,
@@ -528,6 +579,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--decode-kv-global", type=int, default=4096)
     ap.add_argument("--compile-workers", type=int, default=0)
     ap.add_argument("--strict-zero-spills", action="store_true")
+    ap.add_argument("--moe-gather-hw", type=int, choices=(0, 1), default=1)
+    ap.add_argument("--max-layers", type=int, default=0)
+    ap.add_argument("--dump-hidden-dir", type=Path, default=None)
+    ap.add_argument("--dump-layers", type=str, default=None)
+    ap.add_argument("--save-packed-dir", type=Path, default=None)
+    ap.add_argument("--load-packed-dir", type=Path, default=None)
+    ap.add_argument("--neuron-explorer-dir", type=Path, default=None)
     ap.add_argument("--chat", action="store_true")
     ap.add_argument("--warmup-runs", type=int, default=0)
     ap.add_argument("--long-prompt-tokens", type=int, default=0)
@@ -547,6 +605,7 @@ def main(argv: list[str] | None = None) -> int:
             decode_kv_global=args.decode_kv_global,
             compile_workers=args.compile_workers,
             strict_zero_spills=args.strict_zero_spills,
+            gather_hw=args.moe_gather_hw,
         )
     else:
         rc, res = run_generate(
@@ -565,6 +624,13 @@ def main(argv: list[str] | None = None) -> int:
             decode_kv_global=args.decode_kv_global,
             world_size=args.world,
             cache_dir=args.cache_dir,
+            gather_hw=args.moe_gather_hw,
+            max_layers=args.max_layers,
+            dump_hidden_dir=args.dump_hidden_dir,
+            dump_layers_spec=args.dump_layers,
+            save_packed_dir=args.save_packed_dir,
+            load_packed_dir=args.load_packed_dir,
+            neuron_explorer_dir=args.neuron_explorer_dir,
         )
     res["elapsed_s"] = round(time.perf_counter() - t0, 3)
     if args.mode == "cpu-compile" or int(os.environ.get("RANK", "0")) == 0:
