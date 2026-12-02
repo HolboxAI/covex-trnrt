@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -315,12 +316,100 @@ def run_cpu_compile(
     }
 
 
+class _ErgoTok:
+    """Thin tokenizer.json wrapper avoiding trust_remote_code for custom ErgoTokenizer configs."""
+
+    def __init__(self, tok) -> None:
+        self._tok = tok
+
+    def encode(self, text: str) -> list[int]:
+        return list(self._tok.encode(text, add_special_tokens=False).ids)
+
+    def decode(self, ids: list[int]) -> str:
+        return self._tok.decode(ids, skip_special_tokens=False)
+
+
+def _load_ergo_tokenizer(model_dir: Path) -> _ErgoTok:
+    from tokenizers import Tokenizer
+
+    tok_path = model_dir / "tokenizer.json"
+    if tok_path.is_file() and tok_path.stat().st_size > 1024:
+        return _ErgoTok(Tokenizer.from_file(str(tok_path)))
+    from transformers import AutoTokenizer
+
+    hf_tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=False)
+
+    class _HFWrap:
+        def encode(self, text: str) -> list[int]:
+            return list(hf_tok.encode(text, add_special_tokens=False))
+
+        def decode(self, ids: list[int]) -> str:
+            return hf_tok.decode(ids, skip_special_tokens=False)
+
+    return _HFWrap()  # type: ignore[return-value]
+
+
+def _render_chat_prompt(model_dir: Path, user_text: str, *, enable_thinking: bool = False) -> str:
+    import jinja2
+
+    tpl_path = model_dir / "chat_template.jinja"
+    if not tpl_path.is_file():
+        return user_text
+    env = jinja2.Environment(
+        extensions=["jinja2.ext.loopcontrols"],
+        autoescape=False,  # noqa: S701 - plain-text chat prompt template, not HTML
+    )
+
+    def _raise_exc(msg: str) -> None:
+        raise ValueError(msg)
+
+    env.globals["raise_exception"] = _raise_exc
+    tmpl = env.from_string(tpl_path.read_text(encoding="utf-8"))
+    return tmpl.render(
+        messages=[{"role": "user", "content": user_text}],
+        add_generation_prompt=True,
+        enable_thinking=enable_thinking,
+        tools=None,
+    )
+
+
+def _build_exact_length_ids(
+    tok: _ErgoTok, model_dir: Path, base_user_text: str, target_len: int, *, chat: bool
+) -> list[int]:
+    unit = "Trainium2 executes tiled BF16 matrix multiplications across tensor-parallel cores using SRAM buffers. "
+    if chat and (model_dir / "chat_template.jinja").is_file():
+        marker = "__ERGO_PROMPT_FILLER__"
+        tpl = _render_chat_prompt(model_dir, marker + base_user_text)
+        head_str, tail_str = tpl.split(marker, 1)
+        head_ids = tok.encode(head_str)
+        tail_ids = tok.encode(tail_str)
+        total_fixed = len(head_ids) + len(tail_ids)
+        if total_fixed >= target_len:
+            return (head_ids + tail_ids)[:target_len]
+        needed = target_len - total_fixed
+        unit_ids = tok.encode(unit)
+        filler_ids = (unit_ids * (needed // len(unit_ids) + 1))[:needed]
+        return head_ids + filler_ids + tail_ids
+    base_ids = tok.encode(base_user_text)
+    if len(base_ids) >= target_len:
+        return base_ids[:target_len]
+    needed = target_len - len(base_ids)
+    unit_ids = tok.encode(unit)
+    filler_ids = (unit_ids * (needed // len(unit_ids) + 1))[:needed]
+    return filler_ids + base_ids
+
+
 def run_generate(
     model_dir: Path,
     config_path: Path,
     *,
+    mode_name: str = "generate",
+    use_neuron: bool = True,
     prompt: str,
     prompt_ids_csv: str | None,
+    chat: bool = False,
+    warmup_runs: int = 0,
+    long_prompt_tokens: int = 0,
     max_new_tokens: int,
     prefill_len: int,
     prefill_ffn_chunk: int,
@@ -334,30 +423,37 @@ def run_generate(
     from trnrt.engine import tp
 
     if world_size != 64 or int(os.environ.get("WORLD_SIZE", "0")) != 64:
-        return 2, {"mode": "generate", "status": "requires torchrun with 64 ranks"}
+        return 2, {"mode": mode_name, "status": "requires torchrun with 64 ranks"}
     rank = int(os.environ["RANK"])
     port = int(os.environ["MASTER_PORT"])
-    os.environ["NEURON_LIBTORCH_CACHE_ROOT"] = str(cache_dir.resolve())
-    platform.configure_runtime_env()
-    tp.neuron_env(rank, port, 0, world=world_size)
-    dist.init_process_group("gloo")
+    if use_neuron:
+        os.environ["NEURON_LIBTORCH_CACHE_ROOT"] = str(cache_dir.resolve())
+        platform.configure_runtime_env()
+        tp.neuron_env(rank, port, 0, world=world_size)
+    dist.init_process_group("gloo", timeout=datetime.timedelta(minutes=60))
     torch.set_num_threads(tp.rank_threads(world_size))
     try:
-        import libtorch_neuronx_lite  # noqa: F401
+        if use_neuron:
+            import libtorch_neuronx_lite  # noqa: F401
 
-        from trnrt.engine.model_runner import canonical_neuron_backend
+            from trnrt.engine.model_runner import canonical_neuron_backend
+
+            dev = torch.device("neuron:0")
+            backend_fn = canonical_neuron_backend()
+        else:
+            dev = torch.device("cpu")
+            backend_fn = None
 
         cfg = ErgoConfig.from_json(config_path)
         if prompt_ids_csv:
             ids = [int(x.strip()) for x in prompt_ids_csv.split(",") if x.strip()]
             tok_dec = None
         else:
-            from transformers import AutoTokenizer
+            tok_dec = _load_ergo_tokenizer(model_dir)
+            prompt_text = _render_chat_prompt(model_dir, prompt) if chat else prompt
+            ids = tok_dec.encode(prompt_text)
 
-            tok_dec = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=False)
-            ids = tok_dec.encode(prompt, add_special_tokens=True)
-
-        dev = torch.device("neuron:0")
+        t_load0 = time.perf_counter()
         runner = ErgoNeuronRunner.from_checkpoint(
             str(model_dir),
             cfg,
@@ -367,8 +463,14 @@ def run_generate(
             prefill_ffn_chunk=prefill_ffn_chunk,
             decode_kv_global=decode_kv_global,
             device=dev,
-            backend_fn=canonical_neuron_backend(),
+            backend_fn=backend_fn,
+            use_nki=use_neuron,
         )
+        load_s = round(time.perf_counter() - t_load0, 3)
+
+        for _ in range(max(0, warmup_runs)):
+            runner.prefill_and_generate(torch.tensor([ids], dtype=torch.long), max_new_tokens=max_new_tokens)
+
         timings: dict[str, float] = {}
         t0 = time.perf_counter()
         gen_ids = runner.prefill_and_generate(
@@ -377,14 +479,34 @@ def run_generate(
             timings=timings,
         )
         dt = time.perf_counter() - t0
-        payload = {
-            "mode": "generate",
+        payload: dict[str, object] = {
+            "mode": mode_name,
+            "use_nki": use_neuron,
+            "load_s": load_s,
+            "chat": chat,
+            "warmup_runs": warmup_runs,
             "prompt_tokens": len(ids),
             "generated_token_ids": gen_ids,
             "generated_text": tok_dec.decode(gen_ids) if tok_dec is not None else "",
             "wall_s": round(dt, 3),
             **timings,
         }
+        if long_prompt_tokens > 0 and tok_dec is not None:
+            long_ids = _build_exact_length_ids(tok_dec, model_dir, prompt, long_prompt_tokens, chat=chat)
+            long_timings: dict[str, float] = {}
+            tl0 = time.perf_counter()
+            long_gen = runner.prefill_and_generate(
+                torch.tensor([long_ids], dtype=torch.long),
+                max_new_tokens=max_new_tokens,
+                timings=long_timings,
+            )
+            payload["long_prompt"] = {
+                "prompt_tokens": len(long_ids),
+                "generated_token_ids": long_gen,
+                "generated_text": tok_dec.decode(long_gen),
+                "wall_s": round(time.perf_counter() - tl0, 3),
+                **long_timings,
+            }
         return 0, payload
     finally:
         dist.destroy_process_group()
@@ -392,7 +514,7 @@ def run_generate(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    ap.add_argument("--mode", choices=("cpu-compile", "generate"), default="cpu-compile")
+    ap.add_argument("--mode", choices=("cpu-compile", "generate", "cpu-ref"), default="cpu-compile")
     ap.add_argument(
         "--config",
         type=Path,
@@ -406,6 +528,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--decode-kv-global", type=int, default=4096)
     ap.add_argument("--compile-workers", type=int, default=0)
     ap.add_argument("--strict-zero-spills", action="store_true")
+    ap.add_argument("--chat", action="store_true")
+    ap.add_argument("--warmup-runs", type=int, default=0)
+    ap.add_argument("--long-prompt-tokens", type=int, default=0)
     ap.add_argument("--prompt", type=str, default="Explain sliding-window attention in one sentence.")
     ap.add_argument("--prompt-ids", type=str, default=None)
     ap.add_argument("--max-new-tokens", type=int, default=16)
@@ -427,8 +552,13 @@ def main(argv: list[str] | None = None) -> int:
         rc, res = run_generate(
             args.model_dir,
             args.config,
+            mode_name=args.mode,
+            use_neuron=args.mode == "generate",
             prompt=args.prompt,
             prompt_ids_csv=args.prompt_ids,
+            chat=args.chat,
+            warmup_runs=args.warmup_runs,
+            long_prompt_tokens=args.long_prompt_tokens,
             max_new_tokens=args.max_new_tokens,
             prefill_len=args.prefill_len,
             prefill_ffn_chunk=args.prefill_ffn_chunk,
@@ -437,7 +567,7 @@ def main(argv: list[str] | None = None) -> int:
             cache_dir=args.cache_dir,
         )
     res["elapsed_s"] = round(time.perf_counter() - t0, 3)
-    if args.mode != "generate" or int(os.environ.get("RANK", "0")) == 0:
+    if args.mode == "cpu-compile" or int(os.environ.get("RANK", "0")) == 0:
         print(json.dumps(res, indent=2))
     return rc
 

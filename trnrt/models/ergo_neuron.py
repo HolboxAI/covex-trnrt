@@ -835,13 +835,37 @@ class ErgoNeuronRunner:
         decode_kv_global: int = 4096,
         device: torch.device,
         backend_fn=None,
+        use_nki: bool = True,
     ) -> ErgoNeuronRunner:
+        from .ergo_loader import compute_rank_weight_bytes
+
         ck = ErgoCheckpoint(model_dir)
-        top = load_top_level_shard(ck, cfg, rank=rank, tp=tp_world, vocab_parallel=True)
-        shards = [
-            load_layer_shard(ck, cfg, i, rank=rank, tp=tp_world, pack_v2=True, drop_raw_mxfp4=True)
-            for i in range(cfg.num_hidden_layers)
-        ]
+        max_gib = 18.5
+
+        def _move_clean(d: dict[str, object]) -> dict[str, object]:
+            out: dict[str, object] = {}
+            for k in list(d):
+                v = d.pop(k)
+                out[k] = v.to(device) if isinstance(v, torch.Tensor) and k != "exact_tiles" else v
+            return out
+
+        top_cpu = load_top_level_shard(ck, cfg, rank=rank, tp=tp_world, vocab_parallel=True)
+        total_bytes = compute_rank_weight_bytes(top_cpu, [])
+        if total_bytes / (1024**3) >= max_gib:
+            raise MemoryError(f"Top-level Ergo weight footprint {total_bytes / (1024**3):.3f} GiB >= {max_gib:.3f} GiB")
+        top = _move_clean(top_cpu)
+
+        shards: list[dict[str, object]] = []
+        for i in range(cfg.num_hidden_layers):
+            sh_cpu = load_layer_shard(ck, cfg, i, rank=rank, tp=tp_world, pack_v2=True, drop_raw_mxfp4=True)
+            total_bytes += compute_rank_weight_bytes({}, [sh_cpu])
+            if total_bytes / (1024**3) >= max_gib:
+                raise MemoryError(
+                    f"Per-rank Ergo weight footprint {total_bytes / (1024**3):.3f} GiB >= {max_gib:.3f} GiB budget "
+                    "(ensure vocab_parallel=True and drop_raw_mxfp4=True)"
+                )
+            shards.append(_move_clean(sh_cpu))
+
         return cls(
             cfg,
             top,
@@ -852,6 +876,7 @@ class ErgoNeuronRunner:
             decode_kv_global=decode_kv_global,
             device=device,
             backend_fn=backend_fn,
+            use_nki=use_nki,
         )
 
     @torch.no_grad()
@@ -886,6 +911,9 @@ class ErgoNeuronRunner:
 
         k_caches: list[torch.Tensor] = []
         v_caches: list[torch.Tensor] = []
+        is_neuron = self.device.type == "neuron"
+        kv_repack_s = 0.0
+        host_staging_s = 0.0
 
         # Build valid-len prefill KV placement indices so prompt tails land at exact modulo positions.
         local_src_pos = torch.arange(max(0, real_len - local_win), real_len, dtype=torch.long)
@@ -930,26 +958,56 @@ class ErgoNeuronRunner:
                     sh["post_attention_norm"],
                     sh["post_attention_residual_scale"],
                 )
-                chunks = [
-                    self.moe_prefill_ffn_mod(
-                        h_mid[c0 : c0 + self.prefill_ffn_chunk],
-                        sh["ffn_norm"],
-                        sh["gate_kernel"],
-                        sh["router_bias"],
-                        sh["blob_u8"],
-                        sh["expert_output_norm_scale"],
-                        sh["shared_up_proj"],
-                        sh["shared_down_proj"],
-                        sh["shared_norm"],
-                        sh["post_ffn_norm"],
-                        sh["post_ffn_residual_scale"],
-                    )
-                    for c0 in range(0, self.prefill_len, self.prefill_ffn_chunk)
-                ]
-                x = torch.cat(chunks, dim=0)
+                if is_neuron:
+                    ts0 = time.perf_counter()
+                    h_mid_cpu = h_mid.cpu()
+                    host_staging_s += time.perf_counter() - ts0
+                    chunks_cpu: list[torch.Tensor] = []
+                    for c0 in range(0, self.prefill_len, self.prefill_ffn_chunk):
+                        ts_in = time.perf_counter()
+                        chunk_dev = h_mid_cpu[c0 : c0 + self.prefill_ffn_chunk].contiguous().to(self.device)
+                        host_staging_s += time.perf_counter() - ts_in
+                        chunk_out = self.moe_prefill_ffn_mod(
+                            chunk_dev,
+                            sh["ffn_norm"],
+                            sh["gate_kernel"],
+                            sh["router_bias"],
+                            sh["blob_u8"],
+                            sh["expert_output_norm_scale"],
+                            sh["shared_up_proj"],
+                            sh["shared_down_proj"],
+                            sh["shared_norm"],
+                            sh["post_ffn_norm"],
+                            sh["post_ffn_residual_scale"],
+                        )
+                        ts_out = time.perf_counter()
+                        chunks_cpu.append(chunk_out.cpu())
+                        host_staging_s += time.perf_counter() - ts_out
+                    ts_cat = time.perf_counter()
+                    x = torch.cat(chunks_cpu, dim=0).to(self.device)
+                    host_staging_s += time.perf_counter() - ts_cat
+                else:
+                    chunks = [
+                        self.moe_prefill_ffn_mod(
+                            h_mid[c0 : c0 + self.prefill_ffn_chunk],
+                            sh["ffn_norm"],
+                            sh["gate_kernel"],
+                            sh["router_bias"],
+                            sh["blob_u8"],
+                            sh["expert_output_norm_scale"],
+                            sh["shared_up_proj"],
+                            sh["shared_down_proj"],
+                            sh["shared_norm"],
+                            sh["post_ffn_norm"],
+                            sh["post_ffn_residual_scale"],
+                        )
+                        for c0 in range(0, self.prefill_len, self.prefill_ffn_chunk)
+                    ]
+                    x = torch.cat(chunks, dim=0)
 
-            k_seq = k_blks.permute(0, 2, 1).reshape(self.prefill_len, HEAD_DIM).cpu()
-            v_seq = v_blks.reshape(self.prefill_len, HEAD_DIM).cpu()
+            tr0 = time.perf_counter()
+            k_seq = k_blks.cpu().permute(0, 2, 1).reshape(self.prefill_len, HEAD_DIM)
+            v_seq = v_blks.cpu().reshape(self.prefill_len, HEAD_DIM)
             if is_local:
                 k_buf = torch.zeros(1, local_win, HEAD_DIM, dtype=torch.bfloat16)
                 v_buf = torch.zeros(1, local_win, HEAD_DIM, dtype=torch.bfloat16)
@@ -964,22 +1022,27 @@ class ErgoNeuronRunner:
                 kb, vb = pack_kv_cache_blocks(k_buf, v_buf)
             k_caches.append(kb.to(self.device))
             v_caches.append(vb.to(self.device))
+            kv_repack_s += time.perf_counter() - tr0
 
-        tok_t, _ = self.head_mod(x[real_len - 1 : real_len], self.top["norm"], self.top["output"])
+        x_last = (
+            x.cpu()[real_len - 1 : real_len].contiguous().to(self.device) if is_neuron else x[real_len - 1 : real_len]
+        )
+        tok_t, _ = self.head_mod(x_last, self.top["norm"], self.top["output"])
         generated: list[int] = [int(tok_t.cpu().item())]
         t_pre = time.perf_counter()
 
+        cpu_dev = torch.device("cpu")
         for step in range(max_new_tokens - 1):
             cur_pos = real_len + step
-            dec_in = tok_t.view(1, 1)
+            dec_in = torch.tensor([[generated[-1]]], dtype=torch.int64, device=self.device)
             xd = self.embed_mod(dec_in, self.top["tok_embeddings"]).squeeze(0)  # [1, H]
-            cos_d = cos_all[cur_pos : cur_pos + 1].to(self.device)
-            sin_d = sin_all[cur_pos : cur_pos + 1].to(self.device)
+            cos_d = cos_all[cur_pos : cur_pos + 1].contiguous().to(self.device)
+            sin_d = sin_all[cur_pos : cur_pos + 1].contiguous().to(self.device)
 
             loc_slot = cur_pos % local_win
             loc_blk_t = torch.tensor([loc_slot // KV_BLOCK], dtype=torch.int64, device=self.device)
             loc_off_t = torch.tensor([loc_slot % KV_BLOCK], dtype=torch.int64, device=self.device)
-            loc_mask = build_local_ring_mask(1, cur_pos + 1, window=local_win, device=self.device)
+            loc_mask = build_local_ring_mask(1, cur_pos + 1, window=local_win, device=cpu_dev).to(self.device)
             assert loc_mask.shape[1] == local_blks
 
             glb_blk_t = torch.tensor([cur_pos // KV_BLOCK], dtype=torch.int64, device=self.device)
@@ -989,8 +1052,8 @@ class ErgoNeuronRunner:
                 self.decode_kv_global,
                 torch.tensor([cur_pos + 1], dtype=torch.long),
                 is_local=False,
-                device=self.device,
-            )
+                device=cpu_dev,
+            ).to(self.device)
             assert glb_mask.shape[1] == global_blks
 
             for i in range(self.cfg.num_hidden_layers):
@@ -1054,9 +1117,14 @@ class ErgoNeuronRunner:
         t_dec = time.perf_counter()
         if timings is not None:
             prefill_ms = (t_pre - t0) * 1000.0
+            kv_repack_ms = kv_repack_s * 1000.0
+            host_staging_ms = host_staging_s * 1000.0
             decode_steps = max(0, len(generated) - 1)
             decode_ms = (t_dec - t_pre) * 1000.0
             timings["prefill_ms"] = round(prefill_ms, 3)
+            timings["kv_repack_ms"] = round(kv_repack_ms, 3)
+            timings["host_staging_ms"] = round(host_staging_ms, 3)
+            timings["prefill_compute_ms"] = round(max(0.0, prefill_ms - kv_repack_ms - host_staging_ms), 3)
             timings["decode_steps"] = float(decode_steps)
             timings["decode_ms"] = round(decode_ms, 3)
             timings["decode_ms_per_tok"] = round(decode_ms / decode_steps, 3) if decode_steps > 0 else 0.0

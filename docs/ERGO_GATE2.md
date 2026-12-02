@@ -190,3 +190,13 @@ Verified directly on published weights (`model-00001`, `model-00002`, and `model
 | `moe_decode_global` | `084610fc` | 260,296 | 4.21 | 310 | 0 / 0 / 0 |
 
 - **Next stage (`trn2.48xlarge`):** The full 65-shard checkpoint mirror is verified complete and ready for the first 64-rank Trainium2 `T=2048` prefill + 16-greedy-token parity run (`tools/run_ergo_trn2.py --mode generate`).
+
+### 4. Step 3 Real-Weight 64-Rank Bring-Up (`trn2.48xlarge`, **Parity-Failing / Unverified**)
+
+> [!WARNING]
+> **Parity status: FAILED / UNVERIFIED.** Both prompts emitted high-frequency punctuation tokens (`[251336, 549, 251336, ...]`, `", and,  (  \n, ;, ,  "`) instead of the Bedrock `us.amazon.ergo-1.0` reference (`"The capital of France is Paris."`). Latency and memory numbers below are recorded strictly for bring-up tracking and **must not** be cited as validated inference performance until token parity is fixed.
+
+- **Artifact:** [`docs/ergo_trn2_step3_unverified.json`](ergo_trn2_step3_unverified.json)
+- **Peak HBM & Load:** `18.575 GiB / 24.0 GiB` per logical core (`19,945,185,280` bytes, `5.425 GiB` free headroom); `10/10` NEFF cache hits (`22.042 s` warm compile, `94 s` S3 download, `2,661.953 s` parallel 64-rank v2 pack + HBM load).
+- **Warm B=1 decode speed (unverified tokens):** `49.835 ms/tok` (`20.066 tok/s`) on 62-token prompt; `48.654 ms/tok` (`20.553 tok/s`) on 2,048-token prompt (`15` decode steps after first token).
+- **Warm `T=2048` prefill breakdown (unverified tokens):** `53,002.176 ms` (`38.64 tok/s`) total = `6,810.227 ms` compute + `55.932 ms` KV repack + `46,136.017 ms` temporary `.cpu()` MoE-FFN chunk staging.
