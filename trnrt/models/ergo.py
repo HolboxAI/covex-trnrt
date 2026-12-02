@@ -601,3 +601,29 @@ def required_checkpoint_keys(cfg: ErgoConfig) -> set[str]:
         else:
             keys.update({f"{p}.feed_forward.up.weight", f"{p}.feed_forward.down.weight"})
     return keys
+
+
+class ErgoForCausalLM(nn.Module):
+    """Full Amazon Ergo model: embeddings, 64 decoder blocks, final norm, and an untied LM head.
+
+    The residual stream is FP32 (see ``ErgoBlock``); embeddings and the LM head are BF16, matching
+    the released checkpoint (``torch_dtype: bfloat16``). This is the CPU reference the NKI kernels
+    are validated against; it is not the serving path.
+    """
+
+    def __init__(self, cfg: ErgoConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.tok_embeddings = nn.Embedding(cfg.vocab_size, cfg.hidden_size, dtype=torch.bfloat16)
+        rotary = ErgoRotaryTable(cfg.head_dim, cfg.max_position_embeddings, cfg.rope_theta)
+        self.layers = nn.ModuleList([ErgoBlock(cfg, i, rotary=rotary) for i in range(cfg.num_hidden_layers)])
+        self.norm = ErgoRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.output = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False, dtype=torch.bfloat16)
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        x = self.tok_embeddings(input_ids)
+        positions = torch.arange(x.shape[1], device=x.device)
+        for layer in self.layers:
+            x = layer(x, positions)
+        x = self.norm(x)
+        return self.output(x.to(torch.bfloat16))

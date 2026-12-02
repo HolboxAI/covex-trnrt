@@ -11,7 +11,7 @@ tokens/sec/user and millions of tokens per dollar), building on branch `feat/erg
 | 0 | Verify the model definition and MXFP4 layout against the real checkpoint | ✅ Done (2026-12-02) | config, tensor layout, key-set, HBM below |
 | 1 | Reproduce Gate 2 on a `trn2.48xlarge`: toolchain and kernels on device | ⬜ Pending | needs a device host |
 | 2 | Load the real checkpoint, convert to packed MXFP4, validate numerics against the vLLM Ergo image | 🟡 In progress | loader + sharding done on CPU; numerics vs vLLM blocked on device |
-| 3 | Finish the missing kernels (attention prefill, dense layer, embeddings, RMSNorm, LM head, sampler) and the full 64-layer graph | ⬜ Pending | |
+| 3 | Finish the missing kernels (attention prefill, dense layer, embeddings, RMSNorm, LM head, sampler) and the full 64-layer graph | 🟡 In progress | reference model + full graph on CPU; NKI kernels blocked on device |
 | 4 | Adapt the engine to Ergo TP=64/16-chip (batching, scheduler, OpenAI API, 1M-token KV cache) | ⬜ Pending | |
 | 5 | Serve, sweep AgentX concurrency, plot tok/s vs tok/s/user, open the PR | ⬜ Pending | |
 
@@ -43,6 +43,15 @@ tokens/sec/user and millions of tokens per dollar), building on branch `feat/erg
   the mmap shards reproduce `shard_weights_tp64` exactly and the dense-FFN shards reassemble (4 tests).
 - **Blocked on device.** Loading the full 626 GB and validating dequant numerics against the vLLM Ergo
   image need a `trn2` spot host (or the HF download) and the reference outputs.
+
+## Phase 3 — full reference model (in progress)
+
+- **Done on CPU.** `ErgoForCausalLM` in `trnrt/models/ergo.py`: embeddings, 64 `ErgoBlock` layers, final
+  norm, and the untied LM head, with the FP32 residual stream. `load_unsharded` reloads the whole
+  checkpoint, and `test_full_model_roundtrip_forward` proves save → load → forward reproduces the
+  reference logits exactly. This is the golden torch reference the NKI kernels are checked against.
+- **Blocked on device.** The NKI kernels the serving path needs (attention prefill, dense layer,
+  sampler) and compiling the full 64-layer graph require the `nki` simulator or a `trn2` spot host.
 
 ## Blockers
 

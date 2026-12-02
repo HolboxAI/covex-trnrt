@@ -6,7 +6,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from trnrt.models.ergo import ErgoBlock, ErgoConfig, ErgoMoELayer
+from trnrt.models.ergo import ErgoBlock, ErgoConfig, ErgoForCausalLM, ErgoMoELayer
 from trnrt.models.ergo_checkpoint import ErgoCheckpoint, ckpt_name, load_block_shard, module_path
 
 
@@ -69,3 +69,20 @@ def test_dense_ffn_shard_reassembles(tmp_path):
     down = torch.cat([load_block_shard(ck, cfg, r, 64, 0)["feed_forward.down.weight"] for r in range(64)], dim=1)
     assert torch.equal(up, block.state_dict()["feed_forward.up.weight"])
     assert torch.equal(down, block.state_dict()["feed_forward.down.weight"])
+
+
+def test_full_model_roundtrip_forward(tmp_path):
+    from trnrt.models.ergo_checkpoint import load_unsharded
+
+    cfg = _tiny_cfg()
+    model = ErgoForCausalLM(cfg).eval()
+    ids = torch.randint(0, cfg.vocab_size, (1, 8))
+    with torch.no_grad():
+        ref = model(ids)
+
+    save_file({ckpt_name(k): v.contiguous() for k, v in model.state_dict().items()}, tmp_path / "model.safetensors")
+    ck = ErgoCheckpoint(str(tmp_path))
+    reloaded = ErgoForCausalLM(cfg).eval()
+    reloaded.load_state_dict(load_unsharded(ck))
+    with torch.no_grad():
+        assert torch.equal(reloaded(ids), ref)

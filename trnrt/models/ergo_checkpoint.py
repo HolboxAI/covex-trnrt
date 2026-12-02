@@ -27,13 +27,22 @@ _MODULE_TO_CKPT = {v: k for k, v in _CKPT_TO_MODULE.items()}
 
 
 def module_path(ckpt_name: str) -> str:
-    """Map a checkpoint tensor name to the module attribute path."""
-    return _CKPT_TO_MODULE.get(ckpt_name, ckpt_name)
+    """Map a checkpoint tensor name to the module attribute path.
+
+    Suffix-based so it works on both block-local names and full ``layers.{i}.`` paths.
+    """
+    for ckpt_suffix, module_suffix in _CKPT_TO_MODULE.items():
+        if ckpt_name.endswith(ckpt_suffix):
+            return ckpt_name[: -len(ckpt_suffix)] + module_suffix
+    return ckpt_name
 
 
 def ckpt_name(module_path: str) -> str:
     """Map a module attribute path to the checkpoint tensor name (inverse of ``module_path``)."""
-    return _MODULE_TO_CKPT.get(module_path, module_path)
+    for module_suffix, ckpt_suffix in _MODULE_TO_CKPT.items():
+        if module_path.endswith(module_suffix):
+            return module_path[: -len(module_suffix)] + ckpt_suffix
+    return module_path
 
 
 class ErgoCheckpoint:
@@ -149,3 +158,8 @@ def load_block_shard(
             prefix + "feed_forward.down.weight", (slice(None), slice(rank * i, (rank + 1) * i))
         ).contiguous()
     return out
+
+
+def load_unsharded(ck: ErgoCheckpoint) -> dict[str, torch.Tensor]:
+    """Load the whole checkpoint as an unsharded module state dict, applying the name renames."""
+    return {module_path(name): ck.get(name) for name in ck.keys()}
