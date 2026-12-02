@@ -27,7 +27,7 @@ HALF_IS = 32
 E8M0_TABLE = np.array([2.0 ** (i - 127) if i < 255 else np.nan for i in range(256)], dtype=np.float32)
 E4M3_MAX = 240.0
 V2_GROUP_DEFAULT = 2
-V2_RING_DEFAULT = 4
+V2_RING_DEFAULT = 5
 
 
 def _decode_e2m1_pair(packed: torch.Tensor) -> torch.Tensor:
@@ -445,12 +445,13 @@ if nki is not None:
         blob_u8,  # uint8 [E, 128, F]
         group: int = V2_GROUP_DEFAULT,
         ring: int = V2_RING_DEFAULT,
+        gather_hw: int = 1,
         rev: int = 0,
     ):
         """Compute TP=64 routed MoE down-projection partials [N_pairs, 128, C] using FP8-rebased blobs.
 
-        Uses a skewed 4-slot SBUF DMA prefetch ring, grouped pairs (Q=2), and all 128 TensorE/VectorE
-        partitions active on both halves of H for down_proj (eliminating v1 unpack/scale matmuls).
+        Uses a skewed 5-slot SBUF DMA prefetch ring, hardware DGE (dge_mode.hwdge), grouped pairs (Q=2),
+        and all 128 TensorE/VectorE partitions active on both halves of H for down_proj.
         """
         _, tokens, c_tiles = x_tc.shape
         top_k = idx_i32.shape[1]
@@ -582,7 +583,19 @@ if nki is not None:
                 bq = bufs[gl % nr]
                 for s in range(q_sz):
                     e = e_sb.ap(pattern=[[n_pad, 1], [1, 1]], offset=(q_lo + gl) * q_sz + s)
-                    nisa.dma_copy(dst=bq[:, s, :], src=blob_u8.select(0, e))
+                    if gather_hw:
+                        nisa.dma_copy(
+                            dst=bq[:, s, :],
+                            src=blob_u8.ap(
+                                pattern=[[frame_bytes, P], [1, frame_bytes]],
+                                offset=0,
+                                scalar_offset=e,
+                                indirect_dim=0,
+                            ),
+                            dge_mode=nisa.dge_mode.hwdge,
+                        )
+                    else:
+                        nisa.dma_copy(dst=bq[:, s, :], src=blob_u8.select(0, e))
 
             if 0 <= it < n_local:
                 gq = it
@@ -718,6 +731,7 @@ def run_ergo_moe_mxfp4_v2(
     simulate: bool = False,
     group: int | None = None,
     ring: int = V2_RING_DEFAULT,
+    gather_hw: int = 1,
 ) -> torch.Tensor:
     """Execute one TP=64 Ergo v2 FP8-rebased skewed-ring MoE rank pass."""
     tokens, top_k = idx_i32.shape
@@ -742,11 +756,19 @@ def run_ergo_moe_mxfp4_v2(
             blob_u8.detach().numpy(),
             q_sz,
             ring,
+            gather_hw,
         )
         out = torch.from_numpy(raw.astype(np.float32)).to(torch.bfloat16)
         return from_v2_partials(out, tokens, top_k)
 
-    out = ergo_moe_mxfp4_v2_kernel(x_tc, idx_i32.to(torch.int32), blob_u8, group=q_sz, ring=ring)
+    out = ergo_moe_mxfp4_v2_kernel(
+        x_tc,
+        idx_i32.to(torch.int32),
+        blob_u8,
+        group=q_sz,
+        ring=ring,
+        gather_hw=gather_hw,
+    )
     return from_v2_partials(out, tokens, top_k)
 
 

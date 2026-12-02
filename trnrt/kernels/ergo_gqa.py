@@ -275,29 +275,52 @@ if nki is not None:
         scale_f32: float,
         rev: int = 0,
     ):
-        """Streaming online-softmax KV-cache decode kernel [B, 128] for S_kv >= 128 (W=512 & global)."""
+        """Streaming online-softmax KV-cache decode kernel [B, 128] for S_kv >= 128.
+
+        Uses 4-block (512-token) KV tiling when N_blk % 4 == 0, a 2-slot SBUF DMA prefetch ring,
+        and LNC=2 split-KV across both physical cores with nisa.sendrecv merge when B == 1.
+        """
         bsz = k_blocks.shape[0]
         n_blk = k_blocks.shape[1]
+        tile_blks = 4 if n_blk % 4 == 0 else 1
+        tile_kv = tile_blks * KV_BLOCK
+        n_tiles = n_blk // tile_blks
+
+        npg, pid = (nl.num_programs(axes=0), nl.program_id(axis=0)) if nl.program_ndim() else (1, 0)
+        split_kv = npg == 2 and bsz == 1 and n_tiles >= 2
 
         out_hbm = nl.ndarray((bsz, HEAD_DIM), dtype=nl.bfloat16, buffer=nl.shared_hbm)
+        if split_kv:
+            state_sb = nl.ndarray((1, 2 + HEAD_DIM), dtype=nl.float32, buffer=nl.sbuf)
+            rcv_state = nl.ndarray((1, 2 + HEAD_DIM), dtype=nl.float32, buffer=nl.sbuf)
+
         q_sb = nl.ndarray((HEAD_DIM, bsz), dtype=nl.bfloat16, buffer=nl.sbuf)
         nisa.dma_copy(dst=q_sb, src=q_in)
 
-        k_sb = nl.ndarray((HEAD_DIM, KV_BLOCK), dtype=nl.bfloat16, buffer=nl.sbuf)
-        v_sb = nl.ndarray((KV_BLOCK, HEAD_DIM), dtype=nl.bfloat16, buffer=nl.sbuf)
-        m_blk = nl.ndarray((1, KV_BLOCK), dtype=nl.float32, buffer=nl.sbuf)
+        k_ring = (
+            nl.ndarray((HEAD_DIM, tile_kv), dtype=nl.bfloat16, buffer=nl.sbuf),
+            nl.ndarray((HEAD_DIM, tile_kv), dtype=nl.bfloat16, buffer=nl.sbuf),
+        )
+        v_ring = (
+            nl.ndarray((KV_BLOCK, tile_blks * HEAD_DIM), dtype=nl.bfloat16, buffer=nl.sbuf),
+            nl.ndarray((KV_BLOCK, tile_blks * HEAD_DIM), dtype=nl.bfloat16, buffer=nl.sbuf),
+        )
+        m_ring = (
+            nl.ndarray((1, tile_kv), dtype=nl.float32, buffer=nl.sbuf),
+            nl.ndarray((1, tile_kv), dtype=nl.float32, buffer=nl.sbuf),
+        )
 
-        sc_p = nl.ndarray((1, KV_BLOCK), dtype=nl.float32, buffer=nl.psum)
-        sc_sb = nl.ndarray((1, KV_BLOCK), dtype=nl.float32, buffer=nl.sbuf)
+        sc_p = nl.ndarray((1, tile_kv), dtype=nl.float32, buffer=nl.psum)
+        sc_sb = nl.ndarray((1, tile_kv), dtype=nl.float32, buffer=nl.sbuf)
         blk_max = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
         new_max = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
         diff_m = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
         alpha = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
-        shifted = nl.ndarray((1, KV_BLOCK), dtype=nl.float32, buffer=nl.sbuf)
-        probs = nl.ndarray((1, KV_BLOCK), dtype=nl.float32, buffer=nl.sbuf)
+        shifted = nl.ndarray((1, tile_kv), dtype=nl.float32, buffer=nl.sbuf)
+        probs = nl.ndarray((1, tile_kv), dtype=nl.float32, buffer=nl.sbuf)
         blk_sum = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
         l_scaled = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
-        probs_bf = nl.ndarray((1, KV_BLOCK), dtype=nl.bfloat16, buffer=nl.sbuf)
+        probs_bf = nl.ndarray((1, tile_kv), dtype=nl.bfloat16, buffer=nl.sbuf)
         probs_t_p = nl.ndarray((KV_BLOCK, 1), dtype=nl.bfloat16, buffer=nl.psum)
         probs_t = nl.ndarray((KV_BLOCK, 1), dtype=nl.bfloat16, buffer=nl.sbuf)
         pv_p = nl.ndarray((1, HEAD_DIM), dtype=nl.float32, buffer=nl.psum)
@@ -310,48 +333,125 @@ if nki is not None:
         inv_l = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
         out_row = nl.ndarray((1, HEAD_DIM), dtype=nl.bfloat16, buffer=nl.sbuf)
 
-        npg, pid = (nl.num_programs(axes=0), nl.program_id(axis=0)) if nl.program_ndim() else (1, 0)
-        for b in range(pid, bsz, npg):
+        if split_kv:
+            t_lo, t_hi = (0, n_tiles // 2) if pid == 0 else (n_tiles // 2, n_tiles)
+            b_list = (0,)
+        else:
+            t_lo, t_hi = 0, n_tiles
+            b_list = range(pid, bsz, npg)
+
+        n_local_tiles = t_hi - t_lo
+        for b in b_list:
             nisa.memset(dst=m_sb, value=-1e9)
             nisa.memset(dst=l_sb, value=0.0)
             nisa.memset(dst=acc_sb, value=0.0)
             q_col = q_sb[:, b : b + 1]
 
-            for blk in range(n_blk):
-                nisa.dma_copy(dst=k_sb, src=k_blocks[b, blk, :, :])
-                nisa.dma_copy(dst=v_sb, src=v_blocks[b, blk, :, :])
-                nisa.dma_copy(dst=m_blk, src=mask_blocks[b, blk, :, :])
+            for it in range(-1, n_local_tiles):
+                tl = it + 1
+                if 0 <= tl < n_local_tiles:
+                    slot = tl % 2
+                    b_base = t_lo + tl
+                    for j in range(tile_blks):
+                        blk_idx = b_base * tile_blks + j
+                        k_off = j * KV_BLOCK
+                        v_off = j * HEAD_DIM
+                        nisa.dma_copy(
+                            dst=k_ring[slot][:, k_off : k_off + KV_BLOCK],
+                            src=k_blocks[b, blk_idx, :, :],
+                        )
+                        nisa.dma_copy(
+                            dst=v_ring[slot][:, v_off : v_off + HEAD_DIM],
+                            src=v_blocks[b, blk_idx, :, :],
+                        )
+                        nisa.dma_copy(
+                            dst=m_ring[slot][:, k_off : k_off + KV_BLOCK],
+                            src=mask_blocks[b, blk_idx, :, :],
+                        )
 
-                nisa.nc_matmul(dst=sc_p, stationary=q_col, moving=k_sb, accumulate=False)
-                nisa.tensor_scalar(dst=sc_sb, data=sc_p, op0=nl.multiply, operand0=float(scale_f32))
-                nisa.tensor_tensor(dst=sc_sb, data1=sc_sb, data2=m_blk, op=nl.add)
+                tc = it
+                if 0 <= tc < n_local_tiles:
+                    slot = tc % 2
+                    nisa.nc_matmul(dst=sc_p, stationary=q_col, moving=k_ring[slot], accumulate=False)
+                    nisa.tensor_scalar(dst=sc_sb, data=sc_p, op0=nl.multiply, operand0=float(scale_f32))
+                    nisa.tensor_tensor(dst=sc_sb, data1=sc_sb, data2=m_ring[slot], op=nl.add)
 
-                nisa.tensor_reduce(dst=blk_max, op=nl.max, data=sc_sb, axis=1)
-                nisa.tensor_tensor(dst=new_max, data1=m_sb, data2=blk_max, op=nl.maximum)
-                nisa.tensor_tensor(dst=diff_m, data1=m_sb, data2=new_max, op=nl.subtract)
-                nisa.activation(dst=alpha, op=nl.exp, data=diff_m)
+                    nisa.tensor_reduce(dst=blk_max, op=nl.max, data=sc_sb, axis=1)
+                    nisa.tensor_tensor(dst=new_max, data1=m_sb, data2=blk_max, op=nl.maximum)
+                    nisa.tensor_tensor(dst=diff_m, data1=m_sb, data2=new_max, op=nl.subtract)
+                    nisa.activation(dst=alpha, op=nl.exp, data=diff_m)
 
-                nisa.tensor_scalar(dst=shifted, data=sc_sb, op0=nl.subtract, operand0=new_max)
-                nisa.activation(dst=probs, op=nl.exp, data=shifted)
-                nisa.tensor_reduce(dst=blk_sum, op=nl.add, data=probs, axis=1)
+                    nisa.tensor_scalar(dst=shifted, data=sc_sb, op0=nl.subtract, operand0=new_max)
+                    nisa.activation(dst=probs, op=nl.exp, data=shifted)
+                    nisa.tensor_reduce(dst=blk_sum, op=nl.add, data=probs, axis=1)
 
-                nisa.tensor_tensor(dst=l_scaled, data1=l_sb, data2=alpha, op=nl.multiply)
-                nisa.tensor_tensor(dst=l_sb, data1=l_scaled, data2=blk_sum, op=nl.add)
-                nisa.tensor_copy(dst=m_sb, src=new_max)
+                    nisa.tensor_tensor(dst=l_scaled, data1=l_sb, data2=alpha, op=nl.multiply)
+                    nisa.tensor_tensor(dst=l_sb, data1=l_scaled, data2=blk_sum, op=nl.add)
+                    nisa.tensor_copy(dst=m_sb, src=new_max)
 
-                nisa.tensor_copy(dst=probs_bf, src=probs)
-                nisa.nc_transpose(dst=probs_t_p, data=probs_bf)
-                nisa.tensor_copy(dst=probs_t, src=probs_t_p)
-                nisa.nc_matmul(dst=pv_p, stationary=probs_t, moving=v_sb, accumulate=False)
-                nisa.tensor_copy(dst=pv_sb, src=pv_p)
+                    nisa.tensor_copy(dst=probs_bf, src=probs)
+                    for j in range(tile_blks):
+                        k_off = j * KV_BLOCK
+                        v_off = j * HEAD_DIM
+                        nisa.nc_transpose(dst=probs_t_p, data=probs_bf[:, k_off : k_off + KV_BLOCK])
+                        nisa.tensor_copy(dst=probs_t, src=probs_t_p)
+                        nisa.nc_matmul(
+                            dst=pv_p,
+                            stationary=probs_t,
+                            moving=v_ring[slot][:, v_off : v_off + HEAD_DIM],
+                            accumulate=j > 0,
+                        )
+                    nisa.tensor_copy(dst=pv_sb, src=pv_p)
 
-                nisa.tensor_scalar(dst=acc_scaled, data=acc_sb, op0=nl.multiply, operand0=alpha)
-                nisa.tensor_tensor(dst=acc_sb, data1=acc_scaled, data2=pv_sb, op=nl.add)
+                    nisa.tensor_scalar(dst=acc_scaled, data=acc_sb, op0=nl.multiply, operand0=alpha)
+                    nisa.tensor_tensor(dst=acc_sb, data1=acc_scaled, data2=pv_sb, op=nl.add)
 
-            nisa.reciprocal(dst=inv_l, data=l_sb)
-            nisa.tensor_scalar(dst=acc_sb, data=acc_sb, op0=nl.multiply, operand0=inv_l)
-            nisa.tensor_copy(dst=out_row, src=acc_sb)
-            nisa.dma_copy(dst=out_hbm[b : b + 1, :], src=out_row)
+            if not split_kv:
+                nisa.reciprocal(dst=inv_l, data=l_sb)
+                nisa.tensor_scalar(dst=acc_sb, data=acc_sb, op0=nl.multiply, operand0=inv_l)
+                nisa.tensor_copy(dst=out_row, src=acc_sb)
+                nisa.dma_copy(dst=out_hbm[b : b + 1, :], src=out_row)
+
+        if split_kv:
+            oth = 1 - pid
+            nisa.tensor_copy(dst=state_sb[:, 0:1], src=m_sb)
+            nisa.tensor_copy(dst=state_sb[:, 1:2], src=l_sb)
+            nisa.tensor_copy(dst=state_sb[:, 2 : 2 + HEAD_DIM], src=acc_sb)
+            nisa.sendrecv(src=state_sb, dst=rcv_state, send_to_rank=oth, recv_from_rank=oth, pipe_id=0)
+            if pid == 0:
+                m_oth = rcv_state[:, 0:1]
+                l_oth = rcv_state[:, 1:2]
+                acc_oth = rcv_state[:, 2 : 2 + HEAD_DIM]
+                m_both = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
+                w0 = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
+                w1 = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
+                diff0 = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
+                diff1 = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
+                l0 = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
+                l1 = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
+                acc_oth_scaled = nl.ndarray((1, HEAD_DIM), dtype=nl.float32, buffer=nl.sbuf)
+
+                nisa.tensor_tensor(dst=m_both, data1=m_sb, data2=m_oth, op=nl.maximum)
+                nisa.tensor_tensor(dst=diff0, data1=m_sb, data2=m_both, op=nl.subtract)
+                nisa.tensor_tensor(dst=diff1, data1=m_oth, data2=m_both, op=nl.subtract)
+                nisa.activation(dst=w0, op=nl.exp, data=diff0)
+                nisa.activation(dst=w1, op=nl.exp, data=diff1)
+
+                nisa.tensor_tensor(dst=l0, data1=l_sb, data2=w0, op=nl.multiply)
+                nisa.tensor_tensor(dst=l1, data1=l_oth, data2=w1, op=nl.multiply)
+                nisa.tensor_tensor(dst=l_sb, data1=l0, data2=l1, op=nl.add)
+
+                nisa.tensor_scalar(dst=acc_scaled, data=acc_sb, op0=nl.multiply, operand0=w0)
+                nisa.tensor_scalar(dst=acc_oth_scaled, data=acc_oth, op0=nl.multiply, operand0=w1)
+                nisa.tensor_tensor(dst=acc_sb, data1=acc_scaled, data2=acc_oth_scaled, op=nl.add)
+
+                nisa.reciprocal(dst=inv_l, data=l_sb)
+                nisa.tensor_scalar(dst=acc_sb, data=acc_sb, op0=nl.multiply, operand0=inv_l)
+                nisa.tensor_copy(dst=out_row, src=acc_sb)
+                nisa.dma_copy(dst=out_hbm[0:1, :], src=out_row)
+
+        if npg > 1:
+            nisa.core_barrier(data=out_hbm, cores=(0, 1))
 
         return out_hbm
 
@@ -370,6 +470,7 @@ def run_ergo_gqa_decode(
     window: int = 512,
     scaling: float | None = None,
     simulate: bool = False,
+    grid: int = 2,
 ) -> torch.Tensor:
     """Execute one TP=64 Ergo decode attention rank (S_q=1 over cached K/V [B, S_kv, 128])."""
     bsz, s_kv, _ = k_cache.shape
@@ -388,7 +489,8 @@ def run_ergo_gqa_decode(
     if simulate:
         import ml_dtypes
 
-        ctx_np = nki.simulate(ergo_gqa_decode_kernel)(
+        kern = ergo_gqa_decode_kernel[grid] if grid > 1 else ergo_gqa_decode_kernel
+        ctx_np = nki.simulate(kern)(
             q_in.float().numpy().astype(ml_dtypes.bfloat16),
             k_blocks.detach().float().numpy().astype(ml_dtypes.bfloat16),
             v_blocks.detach().float().numpy().astype(ml_dtypes.bfloat16),

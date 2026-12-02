@@ -163,6 +163,7 @@ def _call_routed_moe(
             blob_u8=mod.blob_u8,
             group=q_sz,
             ring=V2_RING_DEFAULT,
+            gather_hw=1,
             rev=MOE_V2_REV,
         )
         return from_v2_partials(routed_n, tokens, top_k)
@@ -270,11 +271,14 @@ class ErgoGate1DecodeLayer(nn.Module):
             self.cfg.moe_routed_scaling_factor,
         )
         partials = _call_routed_moe(self, h_mid, idx, self.cfg.num_experts_per_tok, self.moe_version)
-        expert_partial = funcol.all_reduce(partials, "sum", self.group)
-
         su = h_mid @ self.shared_up_proj
         sa = F.relu(su.float()).square().to(torch.bfloat16)
-        shared_partial = funcol.all_reduce(sa @ self.shared_down_proj, "sum", self.group)
+        shared_local = (sa @ self.shared_down_proj).unsqueeze(1)
+        # Coalesce routed + shared expert reductions into one TP=64 collective (2 AllReduces/layer total).
+        top_k = self.cfg.num_experts_per_tok
+        ffn_reduced = funcol.all_reduce(torch.cat((partials, shared_local), dim=1), "sum", self.group)
+        expert_partial = ffn_reduced[:, :top_k, :]
+        shared_partial = ffn_reduced[:, top_k, :]
 
         flat_normed = F.rms_norm(
             expert_partial.float(),
@@ -286,6 +290,38 @@ class ErgoGate1DecodeLayer(nn.Module):
         routed_out = torch.sum((flat_normed * exp_scales).to(torch.bfloat16).float() * weights.unsqueeze(-1), dim=1)
         shared_out = F.rms_norm(shared_partial.float(), (h_dim,), self.shared_norm.float(), self.cfg.rms_norm_eps)
         return h_mid + (routed_out + shared_out).to(torch.bfloat16)
+
+
+class ErgoStandaloneGQALayer(nn.Module):
+    """Single TP=64 GQA decode attention NKI kernel wrapper (no projections or collectives)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        if ergo_gqa_decode_kernel is None:
+            raise RuntimeError("nki package is required for Ergo GQA standalone bench")
+        self.attn_scale = float(HEAD_DIM**-0.5)
+
+    def forward(
+        self,
+        q_bf16: torch.Tensor,  # [T, 128]
+        k_blocks: torch.Tensor,
+        v_blocks: torch.Tensor,
+        mask_blocks: torch.Tensor,
+    ) -> torch.Tensor:
+        if ergo_gqa_decode_kernel is None:
+            raise RuntimeError("NKI kernels unavailable")
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from trnrt import platform
+
+        return wrap_nki(ergo_gqa_decode_kernel)[platform.nki_grid()](
+            q_in=q_bf16.t().contiguous(),
+            k_blocks=k_blocks,
+            v_blocks=v_blocks,
+            mask_blocks=mask_blocks,
+            scale_f32=self.attn_scale,
+            rev=GQA_REV,
+        )
 
 
 class ErgoStandaloneMoELayer(nn.Module):
@@ -500,6 +536,9 @@ def _parse_compile_log(log_text: str) -> dict[str, int]:
     }
 
 
+STANDALONE_GQA_CASES = ((1, 8192), (1, 131072), (16, 8192))
+
+
 def run_cpu_compile(
     meta_config: Path,
     *,
@@ -508,6 +547,7 @@ def run_cpu_compile(
     world_size: int,
     moe_version: str = "v2",
     include_standalone_moe: bool = False,
+    include_standalone_gqa: bool = False,
 ) -> tuple[int, dict]:
     from trnrt import platform
     from trnrt.compile import cache
@@ -582,6 +622,28 @@ def run_cpu_compile(
                     "kv_len": 0,
                 }
 
+    if include_standalone_gqa:
+        gqa_mod = ErgoStandaloneGQALayer().to(dev)
+        gqa_compiled = _compile_layer(gqa_mod, backend())
+        for bsz, length in STANDALONE_GQA_CASES:
+            n = length // KV_BLOCK
+            q_s = torch.empty(bsz, HEAD_DIM, dtype=torch.bfloat16, device=dev)
+            k_s = torch.empty(bsz, n, HEAD_DIM, KV_BLOCK, dtype=torch.bfloat16, device=dev)
+            v_s = torch.empty_like(k_s)
+            m_s = torch.empty(bsz, n, 1, KV_BLOCK, device=dev)
+            before = set(CAPTURED)
+            with torch.no_grad():
+                gqa_compiled(q_s, k_s, v_s, m_s)
+            added = list(set(CAPTURED) - before)
+            if len(added) != 1:
+                raise RuntimeError(f"Expected one complete graph for standalone gqa B={bsz} KV={length}")
+            key_to_meta[added[0]] = {
+                "kind": "standalone_gqa",
+                "moe_version": "gqa",
+                "batch": bsz,
+                "kv_len": length,
+            }
+
     keys = list(CAPTURED)
     root = Path(cache.local_root(str(cache_dir.resolve())))
 
@@ -602,7 +664,7 @@ def run_cpu_compile(
         ok = bool(result.ok and result.neff_bytes > 0 and cache.is_complete(str(entry)))
         return ok, rec
 
-    with ThreadPoolExecutor(max_workers=max(1, min(len(keys), 9))) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, min(len(keys), 12))) as pool:
         outcomes = list(pool.map(_compile_one, keys))
 
     results = [rec for _, rec in outcomes]
@@ -611,6 +673,7 @@ def run_cpu_compile(
             "mode": "cpu-compile",
             "moe_version": moe_version,
             "include_standalone_moe": include_standalone_moe,
+            "include_standalone_gqa": include_standalone_gqa,
             "status": "compile_failed",
             "entries": results,
             "cases": cases,
@@ -625,6 +688,7 @@ def run_cpu_compile(
         "backend": "neuron_neff",
         "moe_version": moe_version,
         "include_standalone_moe": include_standalone_moe,
+        "include_standalone_gqa": include_standalone_gqa,
         "entries": results,
         "status": "artifacts_ready",
         "spill_status": "zero_spills" if zero_spills else "spills_detected",
@@ -633,12 +697,40 @@ def run_cpu_compile(
     }
 
 
+def _run_chain(
+    fn,
+    *args: torch.Tensor,
+    n_steps: int,
+    repeats: int,
+    label: str,
+    chain_feedback_arg0: bool,
+) -> float:
+    chain_times: list[float] = []
+    for _ in range(repeats):
+        dist.all_reduce(torch.zeros(1))
+        cur0 = args[0]
+        rest = args[1:]
+        start = time.perf_counter()
+        for _ in range(n_steps):
+            out = fn(cur0, *rest)
+            if chain_feedback_arg0:
+                cur0 = out
+        host = out.cpu()
+        if not torch.isfinite(host).all():
+            raise RuntimeError(f"Nonfinite chained output on {label}")
+        elapsed = torch.tensor(((time.perf_counter() - start) * 1e6) / n_steps, dtype=torch.float64)
+        dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
+        chain_times.append(elapsed.item())
+    return round(statistics.median(chain_times), 1)
+
+
 def _sync_bench_step(
     fn,
     *args: torch.Tensor,
     warmup: int,
     iters: int,
     chain: int,
+    step_chain: int = 0,
     label: str,
     chain_feedback_arg0: bool,
 ) -> dict[str, float]:
@@ -658,30 +750,29 @@ def _sync_bench_step(
             dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
             times.append(elapsed.item())
 
-        chain_times: list[float] = []
-        for _ in range(max(2, iters // 2)):
-            dist.all_reduce(torch.zeros(1))
-            cur0 = args[0]
-            rest = args[1:]
-            start = time.perf_counter()
-            for _ in range(chain):
-                out = fn(cur0, *rest)
-                if chain_feedback_arg0:
-                    cur0 = out
-            host = out.cpu()
-            if not torch.isfinite(host).all():
-                raise RuntimeError(f"Nonfinite chained output on {label}")
-            elapsed = torch.tensor(((time.perf_counter() - start) * 1e6) / chain, dtype=torch.float64)
-            dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
-            chain_times.append(elapsed.item())
-
-    return {
-        "median_us": round(statistics.median(times), 1),
-        "p90_us": round(torch.tensor(times, dtype=torch.float64).quantile(0.9).item(), 1),
-        "chained_median_us" if chain_feedback_arg0 else "back_to_back_median_us": round(
-            statistics.median(chain_times), 1
-        ),
-    }
+        chain_val = _run_chain(
+            fn,
+            *args,
+            n_steps=chain,
+            repeats=max(2, iters // 2),
+            label=label,
+            chain_feedback_arg0=chain_feedback_arg0,
+        )
+        out = {
+            "median_us": round(statistics.median(times), 1),
+            "p90_us": round(torch.tensor(times, dtype=torch.float64).quantile(0.9).item(), 1),
+            "chained_median_us" if chain_feedback_arg0 else "back_to_back_median_us": chain_val,
+        }
+        if step_chain > 0 and chain_feedback_arg0:
+            out["step_chain_median_us"] = _run_chain(
+                fn,
+                *args,
+                n_steps=step_chain,
+                repeats=3,
+                label=f"{label}_step{step_chain}",
+                chain_feedback_arg0=True,
+            )
+    return out
 
 
 def run_device_bench(
@@ -691,10 +782,12 @@ def run_device_bench(
     warmup: int,
     iters: int,
     chain: int,
+    step_chain: int,
     world_size: int,
     cache_dir: Path,
     moe_version: str = "v2",
     include_standalone_moe: bool = False,
+    include_standalone_gqa: bool = False,
 ) -> tuple[int, dict]:
     from trnrt import platform
     from trnrt.engine import tp
@@ -702,8 +795,8 @@ def run_device_bench(
     _validate_moe_version(moe_version)
     if world_size != 64 or int(os.environ.get("WORLD_SIZE", "0")) != 64:
         return 2, {"mode": "device", "status": "requires single-node torchrun with 64 ranks"}
-    if warmup < 1 or iters < 1 or chain < 1:
-        raise ValueError("warmup, iters, and chain must be positive")
+    if warmup < 1 or iters < 1 or chain < 1 or step_chain < 0:
+        raise ValueError("warmup, iters, chain must be positive and step_chain >= 0")
     rank = int(os.environ["RANK"])
     port = int(os.environ["MASTER_PORT"])
     os.environ["NEURON_LIBTORCH_ASSERT_CACHE_HIT"] = "1"
@@ -750,6 +843,7 @@ def run_device_bench(
                 warmup=warmup,
                 iters=iters,
                 chain=chain,
+                step_chain=step_chain,
                 label=f"B={bsz} KV={length}",
                 chain_feedback_arg0=True,
             )
@@ -802,8 +896,38 @@ def run_device_bench(
                 b_rec["speedup_v1_over_v2_back_to_back"] = round(v1_b2b / max(v2_b2b, 1e-6), 2)
                 standalone_results[f"b{bsz}"] = b_rec
 
+        standalone_gqa_results: dict[str, dict] = {}
+        if include_standalone_gqa:
+            gqa_compiled = _compile_layer(ErgoStandaloneGQALayer().to(dev), backend_fn)
+            for bsz, length in STANDALONE_GQA_CASES:
+                rng = torch.Generator().manual_seed(bsz + 77)
+                q_d = torch.randn(bsz, HEAD_DIM, dtype=torch.bfloat16, generator=rng).to(dev)
+                rng.manual_seed(4321 + rank // 8)
+                kv_shape = (bsz, length, HEAD_DIM)
+                k, v = pack_kv_cache_blocks(
+                    *(torch.randn(kv_shape, dtype=torch.bfloat16, generator=rng) for _ in range(2))
+                )
+                mask = build_decode_kv_mask(bsz, length, torch.full((bsz,), length), is_local=length == 512)
+                standalone_gqa_results[f"b{bsz}_kv{length}"] = _sync_bench_step(
+                    gqa_compiled,
+                    q_d,
+                    k.to(dev),
+                    v.to(dev),
+                    mask.to(dev),
+                    warmup=warmup,
+                    iters=iters,
+                    chain=chain,
+                    label=f"standalone_gqa_b{bsz}_kv{length}",
+                    chain_feedback_arg0=False,
+                )
+
+        metrics = (
+            ("median_us", "chained_median_us", "step_chain_median_us")
+            if step_chain > 0
+            else ("median_us", "chained_median_us")
+        )
         projected_ms: dict[str, dict[str, float]] = {}
-        for metric in ("median_us", "chained_median_us"):
+        for metric in metrics:
             proj: dict[str, float] = {}
             for b in (1, 16):
                 if f"b{b}_kv512" in results and f"b{b}_kv8192" in results:
@@ -823,12 +947,14 @@ def run_device_bench(
             "backend": "neuron_neff",
             "moe_version": moe_version,
             "include_standalone_moe": include_standalone_moe,
+            "include_standalone_gqa": include_standalone_gqa,
             "rank": rank,
             "world": world_size,
             "cases": cases,
             "chain": chain,
+            "step_chain": step_chain,
             "status": "timed",
-            "scope": "cached attention read and MoE with three TP reductions",
+            "scope": "cached attention read and MoE with two TP reductions",
             "completion": "single-call sync and dependent chain sync",
             "timings": results,
             "component_projection_ms": projected_ms,
@@ -837,6 +963,8 @@ def run_device_bench(
         if include_standalone_moe:
             payload["standalone_moe_us"] = standalone_results
             payload["routing_stats"] = routing_stats
+        if include_standalone_gqa:
+            payload["standalone_gqa_us"] = standalone_gqa_results
         return (0 if within_budget else 1), payload
     finally:
         dist.destroy_process_group()
@@ -858,10 +986,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--batches", type=str, default="1,16")
     ap.add_argument("--extra-cases", type=str, default="1:131072")
     ap.add_argument("--chain", type=int, default=8)
+    ap.add_argument("--step-chain", type=int, default=64)
     ap.add_argument("--warmup", type=int, default=3)
     ap.add_argument("--iters", type=int, default=10)
     ap.add_argument("--moe-version", choices=("v1", "v2"), default="v2")
     ap.add_argument("--include-standalone-moe", action="store_true")
+    ap.add_argument("--include-standalone-gqa", action="store_true")
     args = ap.parse_args(argv)
     if args.mode == "cpu-check":
         os.environ.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
@@ -880,6 +1010,7 @@ def main(argv: list[str] | None = None) -> int:
             world_size=args.world,
             moe_version=args.moe_version,
             include_standalone_moe=args.include_standalone_moe,
+            include_standalone_gqa=args.include_standalone_gqa,
         )
     else:
         rc, res = run_device_bench(
@@ -888,10 +1019,12 @@ def main(argv: list[str] | None = None) -> int:
             warmup=args.warmup,
             iters=args.iters,
             chain=args.chain,
+            step_chain=args.step_chain,
             world_size=args.world,
             cache_dir=args.cache_dir,
             moe_version=args.moe_version,
             include_standalone_moe=args.include_standalone_moe,
+            include_standalone_gqa=args.include_standalone_gqa,
         )
 
     res["elapsed_s"] = round(time.perf_counter() - t0, 3)

@@ -385,12 +385,14 @@ def test_nki_moe_single_dma_per_pair_and_hoisted_tables(tokens: int):
 @pytest.mark.parametrize(
     ("bsz", "s_kv", "is_local"),
     [
+        (1, 512, True),
         (4, 512, True),
+        (4, 1024, False),
         (1, 8192, False),
     ],
 )
 def test_nki_gqa_decode_kv_cache_parity(bsz: int, s_kv: int, is_local: bool):
-    """Verify streaming Flash-decode kernel on local W=512 (B=4) and global S=8192 (B=1)."""
+    """Verify streaming KV_TILE=512 + 2-slot ring + LNC=2 split-KV decode kernel."""
     pytest.importorskip("nki")
     torch.manual_seed(97 + s_kv)
     cfg = _tiny_cfg()

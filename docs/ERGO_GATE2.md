@@ -11,6 +11,7 @@ Reproducible Gate 2 v1 and v2 measurements for **Amazon Ergo** (`Amazon-FMR/Ergo
 - Gate 1 / Gate 2 compile + `64`-rank device harness: [`tools/bench_ergo_gate1_trn2.py`](../tools/bench_ergo_gate1_trn2.py)
 - Machine-readable Gate 2 v1 summary: [`docs/ergo_gate2_v1_results.json`](ergo_gate2_v1_results.json)
 - Machine-readable Gate 2 v2 + standalone v1/v2 comparison summary: [`docs/ergo_gate2_v2_results.json`](ergo_gate2_v2_results.json)
+- Machine-readable Gate 2 v3 compile verification (`12` NEFFs, `0` spills): [`docs/ergo_gate2_v3_compile.json`](ergo_gate2_v3_compile.json)
 
 ## Gate 2 Reproduction Commands
 
@@ -108,3 +109,24 @@ At `B=16` (`128` assignments across `256` experts), ideal expert deduplication c
 
 - `v2` cuts standalone routed MoE latency by **13.48× sync / 19.70× back-to-back at `B=16`** (`24,926.6 -> 1,848.8 us` sync, `24,132.8 -> 1,225.1 us` back-to-back) and cuts whole-component chained `B=16 8K` latency **12.9×** (`1,819.24 -> 140.67 ms`, `B=1 8K` `128.74 -> 54.25 ms`).
 - However, under the synchronized per-layer `.cpu()` benchmark metric (`80 ms / 130 ms` gate), `v2` still measures `165.30 ms` at `B=1` and `250.98 ms` at `B=16`, failing `within_component_budget`. Note that per-layer host `.cpu()` sync in the single-layer harness adds `~1.7 ms/layer` (`~109 ms` over 64 calls at `B=1`) above the dependent chained rate (`54.25 ms` at `B=1 8K` / `140.67 ms` at `B=16 8K`), so even with zero per-layer host-sync (`54.25 ms` / `140.67 ms`), `B=16` chained (`140.67 ms`) remains above `130 ms` before dense/output/sampler work and before deduplicating the `23.4%` overlapping expert loads.
+
+---
+
+## Gate 2 v3 Compile Verification (`neuronx-cc` SDK 2.32, Serving Unpaused)
+
+Based on the chained v2 numbers (`c1 = 54.25 ms`, `c16 = 140.67 ms`), the standalone decode gate is closed and full serving work (`T=2048` prefill + 64-layer `TP=64` real-weight engine) is unpaused. The v3 decode kernels preserve the hardware-DGE ring-5 MoE (`gather_hw=1`), `KV_TILE=512` 2-slot SBUF prefetch + `LNC=2` split-KV GQA (`B=1`), and 2-AllReduce layer coalescing, verified across `12` compiled `.neff` graphs (`176.42 s`, `0` SB spills, `0` PSUM score, `0` DRAM demotions):
+
+| Kind | Case | NEFF Bytes | Wall (s) | `curbb_max` | `curbb_sum` | SB / PSUM / DRAM Spills |
+|---|---|---:|---:|---:|---:|---|
+| `component` (`v3`) | `B=1, KV=512` | 171,847 | 4.01 | 428 | 948 | 0 / 0 / 0 |
+| `component` (`v3`) | `B=1, KV=8192` | 226,246 | 4.09 | 428 | 1,589 | 0 / 0 / 0 |
+| `component` (`v3`) | `B=1, KV=131072` | 611,794 | 5.25 | 5,274 | 11,429 | 0 / 0 / 0 |
+| `component` (`v3`) | `B=16, KV=512` | 931,673 | 12.90 | 6,608 | 14,702 | 0 / 0 / 0 |
+| `component` (`v3`) | `B=16, KV=8192` | 1,336,352 | 14.20 | 6,608 | 24,542 | 0 / 0 / 0 |
+| `standalone_moe_v1` | `B=1` | 739,780 | 4.83 | 9,267 | 18,576 | 0 / 0 / 0 |
+| `standalone_moe_v1` | `B=16` | 11,658,995 | 70.21 | 148,167 | 296,344 | 0 / 0 / 0 |
+| `standalone_moe_v2` | `B=1` | 76,370 | 2.30 | 428 | 862 | 0 / 0 / 0 |
+| `standalone_moe_v2` | `B=16` | 373,581 | 5.00 | 6,608 | 13,624 | 0 / 0 / 0 |
+| `standalone_gqa` | `B=1, KV=8192` | 84,234 | 1.84 | 354 | 693 | 0 / 0 / 0 |
+| `standalone_gqa` | `B=1, KV=131072` | 465,265 | 3.12 | 5,274 | 10,533 | 0 / 0 / 0 |
+| `standalone_gqa` | `B=16, KV=8192` | 482,867 | 3.09 | 5,300 | 10,600 | 0 / 0 / 0 |
