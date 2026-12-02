@@ -50,6 +50,8 @@ tokens/sec/user and millions of tokens per dollar), building on branch `feat/erg
   norm, and the untied LM head, with the FP32 residual stream. `load_unsharded` reloads the whole
   checkpoint, and `test_full_model_roundtrip_forward` proves save → load → forward reproduces the
   reference logits exactly. This is the golden torch reference the NKI kernels are checked against.
+  Top-level dtypes verified against shard 1 of the checkpoint: `tok_embeddings.weight` F32, `norm.weight`
+  F32, `output.weight` BF16 (the embeddings are F32, not BF16, so the HBM estimate counts 4+2 bytes).
 - **Blocked on device.** The NKI kernels the serving path needs (attention prefill, dense layer,
   sampler) and compiling the full 64-layer graph require the `nki` simulator or a `trn2` spot host.
 

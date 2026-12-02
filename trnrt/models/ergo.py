@@ -543,7 +543,8 @@ def estimate_hbm_per_core_gib(cfg: ErgoConfig, *, tp: int = 64, seq_tokens_total
         + h * (cfg.moe_intermediate_size // 2 + cfg.moe_intermediate_size // MXFP4_BLOCK)
     )
     shared_bytes_per_layer = h * cfg.shared_intermediate_size * 2 * 2
-    embed_lm_bytes = cfg.vocab_size * h * 2 * 2
+    # Embeddings are F32 in the released checkpoint; the untied LM head is BF16.
+    embed_lm_bytes = cfg.vocab_size * h * (4 + 2)
     n_moe = cfg.num_hidden_layers - cfg.num_dense_blocks
     total_sharded = (
         dense_bytes
@@ -606,15 +607,15 @@ def required_checkpoint_keys(cfg: ErgoConfig) -> set[str]:
 class ErgoForCausalLM(nn.Module):
     """Full Amazon Ergo model: embeddings, 64 decoder blocks, final norm, and an untied LM head.
 
-    The residual stream is FP32 (see ``ErgoBlock``); embeddings and the LM head are BF16, matching
-    the released checkpoint (``torch_dtype: bfloat16``). This is the CPU reference the NKI kernels
-    are validated against; it is not the serving path.
+    The residual stream is FP32 (see ``ErgoBlock``); embeddings and the final norm are F32, and the
+    untied LM head is BF16, matching the released checkpoint. This is the CPU reference the NKI
+    kernels are validated against; it is not the serving path.
     """
 
     def __init__(self, cfg: ErgoConfig):
         super().__init__()
         self.cfg = cfg
-        self.tok_embeddings = nn.Embedding(cfg.vocab_size, cfg.hidden_size, dtype=torch.bfloat16)
+        self.tok_embeddings = nn.Embedding(cfg.vocab_size, cfg.hidden_size, dtype=torch.float32)
         rotary = ErgoRotaryTable(cfg.head_dim, cfg.max_position_embeddings, cfg.rope_theta)
         self.layers = nn.ModuleList([ErgoBlock(cfg, i, rotary=rotary) for i in range(cfg.num_hidden_layers)])
         self.norm = ErgoRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
