@@ -129,6 +129,11 @@ class StatePool:
     def holds(self, req) -> bool:
         return req.rid in self._held
 
+    def held_rows(self, req) -> list[int]:
+        """The rows the request holds now, allocating none (rows_of allocates on first use)."""
+        held = self._held.get(req.rid)
+        return list(held[0]) if held is not None else []
+
     def is_spec(self, req) -> bool:
         """Whether the request holds a speculative seat (rows_per_req rows); False when it holds none yet."""
         held = self._held.get(req.rid)

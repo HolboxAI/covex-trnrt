@@ -16,6 +16,7 @@ from ..models.loader import load_model, resolve_model_path
 from . import watchdog
 from .kv_pool import PagePool
 from .model_runner import ModelRunner, rowclass_order
+from .perf import Perf, restore_overlap
 from .radix_cache import RadixCache
 from .request import Request, SamplingParams, Status, unsupported
 from .sampler import NUM_TOP_LOGPROBS, unpack
@@ -309,6 +310,9 @@ class LLMEngine:
     # Guided decoding, thinking budgets and min_tokens (engine/guided.py), set in __init__; None on an engine assembled
     # without it (the tests' fake engines), which then serves none of them.
     host_sampling: HostSampling | None = None
+    perf: Perf | None = (
+        None  # engine/perf.py, set in _finish_init (step() makes one for an engine assembled without it)
+    )
 
     def __init__(self, cfg: EngineConfig, scheduling: Scheduling | None = None):
         self.cfg = cfg
@@ -416,6 +420,7 @@ class LLMEngine:
         self.scheduler.states = self.runner.state  # checkpoint rows of the state pool back the radix nodes
         self.scheduler.on_preempt = self.runner.release_slot
         self.radix.free_ckpt = self.runner.state.free_ckpt
+        self.perf = Perf()
         # Host memory under the radix cache (engine/host_cache.py), per rank: host_cache_ckpt_frac of it for state
         # checkpoints, the rest for KV pages. Evicted pages and checkpoints go there (a checkpoint on a running request's
         # path too, when no row is free), and a later hit copies them back.
@@ -442,9 +447,19 @@ class LLMEngine:
                 else:
                     logger.info("save-once host cache off: no context-parallel row groups; every rank keeps its copy")
             self.host_tier = HostTier(self.runner, cfg.page_size, max(1, pages), ckpts, batch=cfg.host_cache_batch)
-            self.radix.offload, self.radix.offload_ckpt = self.host_tier.offload, self.host_tier.offload_ckpt
+            self.radix.offload, self.radix.offload_ckpt = (
+                self._timed_offload(self.host_tier.offload),
+                self.host_tier.offload_ckpt,
+            )
             self.radix.offload_ckpt_hash = self.host_tier.offload_ckpt_hash
             self.scheduler.host = self.host_tier
+        # engine/perf.py: where the wall time goes (GET /v1/stats gauges.perf), and TRNRT_RESTORE_OVERLAP.
+        self.scheduler.perf = self.perf
+        self.scheduler.restore_overlap = restore_overlap()
+        if self.scheduler.restore_overlap:
+            logger.info(
+                "TRNRT_RESTORE_OVERLAP: host-cache restores that the step in flight does not touch skip its wait"
+            )
         self._ids = itertools.count()
         self.last_step = StepStats()
         # Speculative decoding (engine/spec_async.py): drafts proposed and accepted over the engine's run, per request in
@@ -611,21 +626,65 @@ class LLMEngine:
                 flipped = self._dyn_flip(want)
             self.runner.state.prefer_spec = not self._dyn_plain  # a request's first rows take the mode's kind of seat
         self.scheduler.in_flight = self._inflight is not None
+        perf = self.perf
+        if perf is None:  # an engine built without _finish_init (tests' fakes)
+            perf = self.perf = Perf()
+        t_s = time.perf_counter()
         try:
             plan = self.scheduler.schedule()
         except NeedSync:
-            finished = self._drain()
+            perf.schedule.add(time.perf_counter() - t_s)
+            finished = self._timed_drain()
         else:
+            perf.schedule.add(time.perf_counter() - t_s)
             if not plan:
-                finished = self._drain()
+                finished = self._timed_drain()
             else:
-                launches = self._launch(plan)
+                with perf.launch.time():
+                    launches = self._launch(plan)
                 self.scheduler.advance(plan)
-                finished = self._drain()  # read step N while the device runs step N+1
+                finished = self._timed_drain()  # read step N while the device runs step N+1
                 self._inflight = (plan, launches)
                 self.scheduler.in_flight = True
+                # TRNRT_RESTORE_OVERLAP: what this step touches, for the next schedule's restores (Scheduler._overlap_ok)
+                if getattr(self.scheduler, "restore_overlap", False):
+                    self.scheduler.inflight_touch = self._touched(plan)
         self.last_step.seconds = time.perf_counter() - t
+        ls = self.last_step
+        perf.on_step(ls.seconds, ls.num_decode, ls.prefill_chunks, ls.num_prefill_tokens)
         return flipped + finished
+
+    def _timed_drain(self) -> list[Request]:
+        with self.perf.drain.time():
+            return self._drain()
+
+    def _touched(self, plan) -> tuple[set[int], set[int]]:
+        """(device pages, state rows) the calls of a launched step may read or write: every page of every request in it
+        (a decode row attends over all of its pages, a finished request's blind row still writes its tail page) and every
+        state row it names (the requests' own rows, the checkpoint rows it restores from, saves to and writes inside a
+        chunk)."""
+        pages: set[int] = set()
+        rows: set[int] = set()
+        st = self.runner.state
+        for s in plan.seqs():
+            pages.update(s.req.pages)
+            rows.update(r for r in (s.restore, s.save, s.ckpt_row, s.mid[1] if s.mid else None) if r is not None)
+            if st is not None:
+                rows.update(st.held_rows(s.req))
+        return pages, rows
+
+    def _timed_offload(self, offload):
+        """HostTier.offload (a radix eviction to host memory), timed into perf.offload."""
+
+        def f(path, first_page, pages, ckpt=None):
+            t = time.perf_counter()
+            try:
+                return offload(path, first_page, pages, ckpt)
+            finally:
+                self.perf.offload.add(time.perf_counter() - t)
+                self.perf.offload_pages += len(pages)
+
+        return f
 
     # -- speculative decoding (engine/spec_async.py) --------------------------------------
 
