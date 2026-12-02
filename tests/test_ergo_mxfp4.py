@@ -19,9 +19,12 @@ from trnrt.kernels.ergo_gqa import (
 from trnrt.kernels.ergo_moe_mxfp4 import (
     E8M0_TABLE,
     ergo_moe_mxfp4_torch_ref,
+    ergo_moe_mxfp4_v2_torch_ref,
     pack_rank_mxfp4_weights,
+    pack_rank_mxfp4_weights_v2,
     prepare_nki_tables,
     run_ergo_moe_mxfp4,
+    run_ergo_moe_mxfp4_v2,
 )
 from trnrt.models.ergo import (
     ErgoAttention,
@@ -314,10 +317,13 @@ def test_nki_missing_fails_loudly(monkeypatch):
     cfg = _tiny_cfg()
     moe = ErgoMoELayer(cfg)
     packed = pack_rank_mxfp4_weights(moe.shard_weights_tp64(0))
+    packed_v2 = pack_rank_mxfp4_weights_v2(moe.shard_weights_tp64(0))
     x = torch.randn(1, cfg.hidden_size, dtype=torch.bfloat16)
     idx = torch.zeros(1, cfg.num_experts_per_tok, dtype=torch.int32)
     with pytest.raises(RuntimeError, match="nki package is required"):
         run_ergo_moe_mxfp4(x, idx, packed, simulate=True)
+    with pytest.raises(RuntimeError, match="nki package is required"):
+        run_ergo_moe_mxfp4_v2(x, idx, packed_v2, simulate=True)
 
     with pytest.raises(RuntimeError, match="nki package is required"):
         run_ergo_gqa_rank(
@@ -397,3 +403,85 @@ def test_nki_gqa_decode_kv_cache_parity(bsz: int, s_kv: int, is_local: bool):
     ref = ergo_gqa_decode_torch_ref(q, k_cache, v_cache, kv_lens, wo, is_local=is_local, window=512)
     sim = run_ergo_gqa_decode(q, k_cache, v_cache, kv_lens, wo, is_local=is_local, window=512, simulate=True)
     assert _rel_l2(sim, ref) < 0.01
+
+
+def test_v2_packer_shape_guard_and_rebase_exactness():
+    """Verify v2 FP8-rebased packer shapes (including H=8192, E=256), 0xFF guard, and Torch reference parity."""
+    cfg = _tiny_cfg()
+    moe = ErgoMoELayer(cfg)
+    with torch.no_grad():
+        p_up, s_up = pack_mxfp4(torch.randn(cfg.num_experts, cfg.moe_intermediate_size, cfg.hidden_size) * 0.05)
+        p_dn, s_dn = pack_mxfp4(torch.randn(cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size) * 0.05)
+        moe.up_proj.copy_(p_up)
+        moe.up_proj_scale.copy_(s_up)
+        moe.down_proj.copy_(p_dn)
+        moe.down_proj_scale.copy_(s_dn)
+
+    shard = moe.shard_weights_tp64(0)
+    packed_v1 = pack_rank_mxfp4_weights(shard)
+    packed_v2 = pack_rank_mxfp4_weights_v2(shard, return_stats=True)
+    assert packed_v2["blob_u8"].shape == (cfg.num_experts, 128, cfg.hidden_size + 4 * (cfg.hidden_size // 128))
+
+    x = torch.randn(2, cfg.hidden_size, dtype=torch.bfloat16)
+    _, idx = route_ergo_topk(
+        x,
+        shard["gate_kernel"],
+        shard["router_bias"],
+        cfg.num_experts_per_tok,
+        cfg.moe_routed_scaling_factor,
+    )
+    ref_v1 = ergo_moe_mxfp4_torch_ref(x, idx.to(torch.int32), packed_v1)
+    ref_v2 = ergo_moe_mxfp4_v2_torch_ref(x, idx.to(torch.int32), packed_v2["blob_u8"])
+    assert _rel_l2(ref_v2, ref_v1) < 0.01
+
+    bad_shard = dict(shard)
+    bad_shard["down_proj_scale"] = shard["down_proj_scale"].clone()
+    bad_shard["down_proj_scale"][0, 0, 0] = 255
+    with pytest.raises(ValueError, match="0xFF"):
+        pack_rank_mxfp4_weights_v2(bad_shard)
+
+    # Validate full H=8192, E=256 blob frame width (8448 bytes/partition) directly without 64-rank weights.
+    gen = torch.Generator().manual_seed(7)
+    raw_full = {
+        "up_proj": torch.randint(0, 256, (256, 64, 4096), generator=gen, dtype=torch.uint8),
+        "up_proj_scale": torch.randint(123, 128, (256, 64, 256), generator=gen, dtype=torch.uint8),
+        "down_proj": torch.randint(0, 256, (256, 8192, 32), generator=gen, dtype=torch.uint8),
+        "down_proj_scale": torch.randint(123, 128, (256, 8192, 2), generator=gen, dtype=torch.uint8),
+    }
+    full_v2 = pack_rank_mxfp4_weights_v2(raw_full, return_stats=True)
+    assert full_v2["blob_u8"].shape == (256, 128, 8448)
+    assert int(full_v2["exact_tiles"][0].item()) == int(full_v2["exact_tiles"][1].item())
+
+
+@pytest.mark.parametrize("tokens", [1, 4])
+def test_nki_moe_v2_fp8_ring_parity(tokens: int):
+    """Verify v2 FP8-rebased skewed-ring MoE kernel matches both v2 and v1 Torch references under nki.simulate."""
+    pytest.importorskip("nki")
+    torch.manual_seed(53 + tokens)
+    cfg = _tiny_cfg()
+    moe = ErgoMoELayer(cfg)
+    with torch.no_grad():
+        moe.gate_kernel.normal_(0, 0.05)
+        p_up, s_up = pack_mxfp4(torch.randn(cfg.num_experts, cfg.moe_intermediate_size, cfg.hidden_size) * 0.05)
+        p_dn, s_dn = pack_mxfp4(torch.randn(cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size) * 0.05)
+        moe.up_proj.copy_(p_up)
+        moe.up_proj_scale.copy_(s_up)
+        moe.down_proj.copy_(p_dn)
+        moe.down_proj_scale.copy_(s_dn)
+
+    shard0 = moe.shard_weights_tp64(0)
+    packed_v1 = pack_rank_mxfp4_weights(shard0)
+    packed_v2 = pack_rank_mxfp4_weights_v2(shard0)
+    x = torch.randn(tokens, cfg.hidden_size, dtype=torch.bfloat16)
+    _, idx = route_ergo_topk(
+        x,
+        shard0["gate_kernel"],
+        shard0["router_bias"],
+        cfg.num_experts_per_tok,
+        cfg.moe_routed_scaling_factor,
+    )
+    ref_v1 = ergo_moe_mxfp4_torch_ref(x, idx.to(torch.int32), packed_v1)
+    ref_v2 = ergo_moe_mxfp4_v2_torch_ref(x, idx.to(torch.int32), packed_v2["blob_u8"])
+    sim_v2 = run_ergo_moe_mxfp4_v2(x, idx.to(torch.int32), packed_v2, simulate=True)
+    assert _rel_l2(sim_v2, ref_v2) < 0.01
+    assert _rel_l2(sim_v2, ref_v1) < 0.01
