@@ -9,7 +9,7 @@ tokens/sec/user and millions of tokens per dollar), building on branch `feat/erg
 | Phase | What it does | Status | Evidence |
 |---|---|---|---|
 | 0 | Verify the model definition and MXFP4 layout against the real checkpoint | ✅ Done (2026-12-02) | config, tensor layout, key-set, HBM below |
-| 1 | Reproduce Gate 2 on a `trn2.48xlarge`: toolchain and kernels on device | ⬜ Pending | needs a device host |
+| 1 | Reproduce Gate 2 on a `trn2.48xlarge`: toolchain and kernels on device | ✅ Done (2026-12-02) | 18 tests pass; timings within ~0–4% of docs; routing exact |
 | 2 | Load the real checkpoint, convert to packed MXFP4, validate numerics against the vLLM Ergo image | 🟡 In progress | loader + sharding done on CPU; numerics vs vLLM blocked on device |
 | 3 | Finish the missing kernels (attention prefill, dense layer, embeddings, RMSNorm, LM head, sampler) and the full 64-layer graph | 🟡 In progress | reference model + full graph on CPU; NKI kernels blocked on device |
 | 4 | Adapt the engine to Ergo TP=64/16-chip (batching, scheduler, OpenAI API, 1M-token KV cache) | ⬜ Pending | |
@@ -33,6 +33,18 @@ tokens/sec/user and millions of tokens per dollar), building on branch `feat/erg
 - **CPU tests.** `pytest tests/test_ergo_mxfp4.py` on CPU: 11 passed, 7 skipped. The skips are the
   `nki`-simulator tests (Linux/Neuron-only), which move to Phase 1 on the device. Bit-level numerics
   against real weights are Phase 2 (needs the 626 GB download and the vLLM Ergo reference).
+
+## Phase 1 — Gate 2 reproduced on device (done)
+
+On a spot `trn2.48xlarge` (us-west-2d, `i-09335e2019d4b6e69`, pinned container SDK 2.32.0 on a
+SDK 2.33.1 host):
+- `pytest tests/test_ergo_mxfp4.py`: **18/18 passed**, including the 7 `nki`-simulator tests.
+- `--mode cpu-check`: `parity_pass` (MoE `rel_l2 = 0.0`).
+- `--mode cpu-compile`: 9 v2 graphs, `zero_spills`, 175.7 s.
+- `--mode device` (torchrun, 64 ranks, warmup 3 / iters 10): timings within ~0–4% of the documented
+  Gate-2 numbers; routing stats exact (98 distinct experts, 23.44% duplicate fraction). Gate verdict
+  reproduced: `within_component_budget: false` (164.93 ms > 80 ms, 249.52 ms > 130 ms).
+- Raw result: `benchmarks/results/2026-12-02-ergo-gate2-device-repro.json`.
 
 ## Phase 2 — checkpoint loader (in progress)
 

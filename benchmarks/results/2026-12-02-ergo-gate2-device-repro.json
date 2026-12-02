@@ -1,0 +1,52 @@
+{
+  "reproduction_of": "ergo-gate2-v2",
+  "date": "2026-12-02",
+  "instance": "trn2.48xlarge us-west-2d (spot)",
+  "host_ami": "Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.33.1",
+  "container": "public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.24.0.1.1.0-neuronx-py313-sdk2.32.0-ubuntu24.04@sha256:be11c204f419a63e2487b2124005156dad091fb9edbfcadf42d81b745e284c12",
+  "commit": "a810c9c",
+  "tests": "18 passed (pytest tests/test_ergo_mxfp4.py, incl. nki simulator)",
+  "cpu_check_parity": "pass (moe rel_l2 = 0.0)",
+  "compile": "zero_spills, 175.7s",
+  "device": {
+    "mode": "device",
+    "backend": "neuron_neff",
+    "moe_version": "v2",
+    "world": 64,
+    "cases": [[1, 512], [1, 8192], [16, 512], [16, 8192], [1, 131072]],
+    "chain": 8,
+    "status": "timed",
+    "component_projection_ms": {
+      "median_us": {"b1_8k": 164.93, "b16_8k": 249.52, "b1_128k": 202.14},
+      "chained_median_us": {"b1_8k": 55.29, "b16_8k": 136.2, "b1_128k": 89.34}
+    },
+    "within_component_budget": false,
+    "standalone_moe_us": {
+      "b1": {
+        "v1": {"median_us": 1856.7, "p90_us": 1961.5, "back_to_back_median_us": 1582.6},
+        "v2": {"median_us": 427.5, "p90_us": 514.7, "back_to_back_median_us": 279.4},
+        "speedup_v1_over_v2_sync": 4.34,
+        "speedup_v1_over_v2_back_to_back": 5.66
+      },
+      "b16": {
+        "v1": {"median_us": 25067.2, "p90_us": 25191.7, "back_to_back_median_us": 24230.1},
+        "v2": {"median_us": 1897.8, "p90_us": 1997.1, "back_to_back_median_us": 1020.5},
+        "speedup_v1_over_v2_sync": 13.21,
+        "speedup_v1_over_v2_back_to_back": 23.74
+      }
+    },
+    "routing_stats": {
+      "b1": {"total_assignments": 8, "distinct_experts": 8, "max_tokens_per_expert": 1, "duplicate_assignment_fraction": 0.0},
+      "b16": {"total_assignments": 128, "distinct_experts": 98, "max_tokens_per_expert": 3, "duplicate_assignment_fraction": 0.2344}
+    },
+    "elapsed_s": 78.251
+  },
+  "vs_documented": {
+    "b1_8k_sync_ms": "164.93 vs 165.30 (-0.2%)",
+    "b1_8k_chained_ms": "55.29 vs 54.25 (+1.9%)",
+    "b16_8k_chained_ms": "136.20 vs 140.67 (-3.2%)",
+    "b1_128k_chained_ms": "89.34 vs 88.70 (+0.7%)",
+    "moe_v1_to_v2_speedup_b16": "13.21x vs 13.48x",
+    "routing_dup_fraction_b16": "0.2344 vs 0.2344 (exact)"
+  }
+}
