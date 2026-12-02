@@ -1,0 +1,35 @@
+{
+  "phase": "2 - real checkpoint load + dequant validation",
+  "date": "2026-12-02",
+  "instance": "trn2.48xlarge us-west-2d (spot)",
+  "checkpoint": "Amazon-FMR/Ergo (626 GB, 65 shards)",
+  "loader": {
+    "num_tensors": 1275,
+    "key_set_match": true,
+    "missing": [],
+    "extra": []
+  },
+  "dequant_mxfp4_expert0": {
+    "up_proj_shape": [256, 4096, 4096],
+    "up_proj_dtype": "uint8",
+    "scale_shape": [256, 4096, 256],
+    "dequant_shape": [4096, 8192],
+    "min": -0.1875,
+    "max": 0.125,
+    "mean": 0.0,
+    "std": 0.011,
+    "finite": true,
+    "scale_byte_range": [99, 123]
+  },
+  "full_model_forward": {
+    "state_dict_tensors": 1275,
+    "load_state_dict_s": 9.0,
+    "input": "BOS token id 2",
+    "logits_shape": [1, 1, 262144],
+    "logits_dtype": "bfloat16",
+    "logits_finite": true,
+    "top5_token_ids": [251336, 251491, 109, 108, 251334],
+    "top5_probs": [0.0573, 0.0219, 0.0117, 0.0116, 0.0091]
+  },
+  "remaining": "vLLM Ergo image cross-check (needs a GPU instance; not runnable on trn2)"
+}

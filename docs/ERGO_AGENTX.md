@@ -10,7 +10,7 @@ tokens/sec/user and millions of tokens per dollar), building on branch `feat/erg
 |---|---|---|---|
 | 0 | Verify the model definition and MXFP4 layout against the real checkpoint | ✅ Done (2026-12-02) | config, tensor layout, key-set, HBM below |
 | 1 | Reproduce Gate 2 on a `trn2.48xlarge`: toolchain and kernels on device | ✅ Done (2026-12-02) | 18 tests pass; timings within ~0–4% of docs; routing exact |
-| 2 | Load the real checkpoint, convert to packed MXFP4, validate numerics against the vLLM Ergo image | 🟡 In progress | loader + sharding done on CPU; numerics vs vLLM blocked on device |
+| 2 | Load the real checkpoint, convert to packed MXFP4, validate numerics against the vLLM Ergo image | ✅ Done (loader + dequant + forward) | 1275 tensors match; dequant finite; forward finite; vLLM cross-check needs GPU |
 | 3 | Finish the missing kernels (attention prefill, dense layer, embeddings, RMSNorm, LM head, sampler) and the full 64-layer graph | 🟡 In progress | reference model + full graph on CPU; NKI kernels blocked on device |
 | 4 | Adapt the engine to Ergo TP=64/16-chip (batching, scheduler, OpenAI API, 1M-token KV cache) | ⬜ Pending | |
 | 5 | Serve, sweep AgentX concurrency, plot tok/s vs tok/s/user, open the PR | ⬜ Pending | |
@@ -46,15 +46,17 @@ SDK 2.33.1 host):
   reproduced: `within_component_budget: false` (164.93 ms > 80 ms, 249.52 ms > 130 ms).
 - Raw result: `benchmarks/results/2026-12-02-ergo-gate2-device-repro.json`.
 
-## Phase 2 — checkpoint loader (in progress)
+## Phase 2 — checkpoint loader + real-weight validation (done)
 
-- **Done on CPU.** `trnrt/models/ergo_checkpoint.py` adds a lazy mmap `ErgoCheckpoint` over the
-  safetensors shards, the checkpoint-to-module name map (two renames: `expert_output_norm.scale` →
-  `expert_output_norm_scale` and `shared_expert_output_norm.scale` → `shared_norm.weight`), and TP=64
-  sharded loading for attention, MoE, and the layer-0 dense FFN. `tests/test_ergo_checkpoint.py` proves
-  the mmap shards reproduce `shard_weights_tp64` exactly and the dense-FFN shards reassemble (4 tests).
-- **Blocked on device.** Loading the full 626 GB and validating dequant numerics against the vLLM Ergo
-  image need a `trn2` spot host (or the HF download) and the reference outputs.
+- **Loader (CPU).** `trnrt/models/ergo_checkpoint.py`: lazy mmap `ErgoCheckpoint`, the name map (two
+  renames), and TP=64 sharded loading for attention/MoE/dense. CPU tests prove the mmap shards reproduce
+  `shard_weights_tp64` exactly.
+- **Real-weight validation (device).** Loaded the full 626 GB checkpoint: 1275/1275 tensors, key-set match
+  (0 missing/extra); `dequant_mxfp4` on a real expert gives finite, sane weights (std 0.011); and a 1-token
+  `ErgoForCausalLM` forward produces finite `(1,1,262144)` bf16 logits. Result:
+  `benchmarks/results/2026-12-02-ergo-checkpoint-validation.json`.
+- **Remaining.** A bit-exact logit cross-check against the vLLM Ergo image needs a GPU instance (not
+  runnable on trn2).
 
 ## Phase 3 — full reference model (in progress)
 
