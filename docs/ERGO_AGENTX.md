@@ -10,7 +10,7 @@ tokens/sec/user and millions of tokens per dollar), building on branch `feat/erg
 |---|---|---|---|
 | 0 | Verify the model definition and MXFP4 layout against the real checkpoint | ✅ Done (2026-12-02) | config, tensor layout, key-set, HBM below |
 | 1 | Reproduce Gate 2 on a `trn2.48xlarge`: toolchain and kernels on device | ⬜ Pending | needs a device host |
-| 2 | Load the real checkpoint, convert to packed MXFP4, validate numerics against the vLLM Ergo image | ⬜ Pending | |
+| 2 | Load the real checkpoint, convert to packed MXFP4, validate numerics against the vLLM Ergo image | 🟡 In progress | loader + sharding done on CPU; numerics vs vLLM blocked on device |
 | 3 | Finish the missing kernels (attention prefill, dense layer, embeddings, RMSNorm, LM head, sampler) and the full 64-layer graph | ⬜ Pending | |
 | 4 | Adapt the engine to Ergo TP=64/16-chip (batching, scheduler, OpenAI API, 1M-token KV cache) | ⬜ Pending | |
 | 5 | Serve, sweep AgentX concurrency, plot tok/s vs tok/s/user, open the PR | ⬜ Pending | |
@@ -33,6 +33,16 @@ tokens/sec/user and millions of tokens per dollar), building on branch `feat/erg
 - **CPU tests.** `pytest tests/test_ergo_mxfp4.py` on CPU: 11 passed, 7 skipped. The skips are the
   `nki`-simulator tests (Linux/Neuron-only), which move to Phase 1 on the device. Bit-level numerics
   against real weights are Phase 2 (needs the 626 GB download and the vLLM Ergo reference).
+
+## Phase 2 — checkpoint loader (in progress)
+
+- **Done on CPU.** `trnrt/models/ergo_checkpoint.py` adds a lazy mmap `ErgoCheckpoint` over the
+  safetensors shards, the checkpoint-to-module name map (two renames: `expert_output_norm.scale` →
+  `expert_output_norm_scale` and `shared_expert_output_norm.scale` → `shared_norm.weight`), and TP=64
+  sharded loading for attention, MoE, and the layer-0 dense FFN. `tests/test_ergo_checkpoint.py` proves
+  the mmap shards reproduce `shard_weights_tp64` exactly and the dense-FFN shards reassemble (4 tests).
+- **Blocked on device.** Loading the full 626 GB and validating dequant numerics against the vLLM Ergo
+  image need a `trn2` spot host (or the HF download) and the reference outputs.
 
 ## Blockers
 
