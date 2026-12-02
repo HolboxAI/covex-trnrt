@@ -11,9 +11,10 @@ from safetensors import safe_open
 from . import glm5_next, hybrid, linear_attn, mla
 from .config import LinearSpec, ModelConfig
 from .decoder import DecoderForCausalLM
+from .ergo_engine import ErgoTPModel
 from .quant import FP8, dequant, fit_e4m3_max, quantize_fp8_rows
 
-ARCHITECTURES = {a: DecoderForCausalLM for a in glm5_next.ARCHITECTURES}
+ARCHITECTURES = {**{a: DecoderForCausalLM for a in glm5_next.ARCHITECTURES}, "ErgoForCausalLM": ErgoTPModel}
 
 # Checkpoint tensor names (suffixes after model.layers.{i}.).
 NAMES = {
@@ -37,8 +38,10 @@ def resolve_model_path(model: str, revision: str | None = None) -> str:
     tag; None: the repo's default branch). A revision pins a download only: with a local directory it is refused."""
     if os.path.isdir(model):
         if revision is not None:
-            raise ValueError(f"revision {revision!r} given with a local checkpoint directory ({model}): a revision "
-                             "only selects what a Hugging Face repo id downloads")
+            raise ValueError(
+                f"revision {revision!r} given with a local checkpoint directory ({model}): a revision "
+                "only selects what a Hugging Face repo id downloads"
+            )
         return model
     from huggingface_hub import snapshot_download
 
@@ -73,7 +76,7 @@ class _Checkpoint:
         # under the usual model. names.
         vl = "model.language_model."
         for name in [n for n in self._where if n.startswith(vl)]:
-            self._where.setdefault("model." + name[len(vl):], _Alias(self._where[name], name))
+            self._where.setdefault("model." + name[len(vl) :], _Alias(self._where[name], name))
 
     def __contains__(self, name: str) -> bool:
         return name in self._where
@@ -124,10 +127,23 @@ class _Checkpoint:
         return sl[rows or slice(None)][:, cols]
 
 
-def load_model(path: str, cfg: ModelConfig, dtype: torch.dtype, device: torch.device, max_positions: int,
-               tp_rank: int = 0, tp_size: int = 1, tp_group=None, keep_fp8: bool = False,
-               fp8_max: float = 240.0, vocab_parallel: bool = False, moe_kernel: str = "xla",
-               attn_tp: int | None = None, attn_group=None, mtp: bool = False):
+def load_model(
+    path: str,
+    cfg: ModelConfig,
+    dtype: torch.dtype,
+    device: torch.device,
+    max_positions: int,
+    tp_rank: int = 0,
+    tp_size: int = 1,
+    tp_group=None,
+    keep_fp8: bool = False,
+    fp8_max: float = 240.0,
+    vocab_parallel: bool = False,
+    moe_kernel: str = "xla",
+    attn_tp: int | None = None,
+    attn_group=None,
+    mtp: bool = False,
+):
     """keep_fp8: weights the checkpoint quantizes stay FP8 on the device (dequantized in-graph);
     otherwise they are dequantized to `dtype` here. fp8_max: the device's largest finite e4m3.
     attn_tp / attn_group: the attention TP (DecoderForCausalLM; None = its default). mtp: build and load the
@@ -135,17 +151,54 @@ def load_model(path: str, cfg: ModelConfig, dtype: torch.dtype, device: torch.de
     cls = ARCHITECTURES.get(cfg.architecture)
     if cls is None:
         raise NotImplementedError(f"architecture {cfg.architecture} is not supported (have: {sorted(ARCHITECTURES)})")
+    if cls is ErgoTPModel:
+        from .ergo import ErgoConfig
+
+        ecfg = cfg.ergo if isinstance(cfg.ergo, ErgoConfig) else ErgoConfig.from_json(os.path.join(path, "config.json"))
+        reduce_fn = None
+        if tp_group is not None:
+            import torch.distributed as dist
+
+            def reduce_fn(t: torch.Tensor) -> torch.Tensor:
+                out = t.clone()
+                dist.all_reduce(out, group=tp_group)
+                return out
+
+        return (
+            ErgoTPModel.from_checkpoint(
+                path,
+                ecfg,
+                tp_size=tp_size,
+                ranks=[tp_rank] if tp_group is not None else None,
+                moe_mode="v1" if moe_kernel == "v1" else "v2",
+                all_reduce_fn=reduce_fn,
+            )
+            .to(device)
+            .eval()
+        )
     # Build on the meta device and materialise piece by piece: a module is allocated on the
     # host, filled from the checkpoint and moved to `device` before the next one is
     # allocated, so host memory peaks at one layer per rank instead of the whole shard.
     with torch.device("meta"):
-        model = cls(cfg, dtype, max_positions, tp_rank, tp_size, tp_group, keep_fp8=keep_fp8,
-                    vocab_parallel=vocab_parallel, moe_kernel=moe_kernel, attn_tp=attn_tp, attn_group=attn_group,
-                    mtp=mtp)
+        model = cls(
+            cfg,
+            dtype,
+            max_positions,
+            tp_rank,
+            tp_size,
+            tp_group,
+            keep_fp8=keep_fp8,
+            vocab_parallel=vocab_parallel,
+            moe_kernel=moe_kernel,
+            attn_tp=attn_tp,
+            attn_group=attn_group,
+            mtp=mtp,
+        )
     model.materialize = lambda mod: _materialize(mod, device)
     _load_decoder(model, path, dtype, fp8_max)
-    model.register_buffer("vocab_start_t", torch.tensor(model.vocab_start, dtype=torch.int64).to(device),
-                          persistent=False)
+    model.register_buffer(
+        "vocab_start_t", torch.tensor(model.vocab_start, dtype=torch.int64).to(device), persistent=False
+    )
     model.rank_buffers(device)
     del model.materialize
     stray = [n for n, t in [*model.named_parameters(), *model.named_buffers()] if t.device != device]
@@ -206,8 +259,16 @@ def _concat(parts: list[tuple[torch.Tensor, torch.Tensor | None]]):
     return torch.cat([dequant(w, s, torch.float32) if s is not None else w.float() for w, s in parts]), None
 
 
-def _assign(param, scale_param, w: torch.Tensor, s: torch.Tensor | None, dtype, bk: int | None,
-            fp8_max: float, row_group: int | None = None) -> None:
+def _assign(
+    param,
+    scale_param,
+    w: torch.Tensor,
+    s: torch.Tensor | None,
+    dtype,
+    bk: int | None,
+    fp8_max: float,
+    row_group: int | None = None,
+) -> None:
     """Store checkpoint data (w, s) into a model weight: FP8 + scale when the model keeps it
     quantized, otherwise dequantized to the model dtype. row_group: fit_e4m3_max's."""
     if scale_param is None:
@@ -223,7 +284,7 @@ def _assign(param, scale_param, w: torch.Tensor, s: torch.Tensor | None, dtype, 
 def _load_decoder(model: DecoderForCausalLM, path: str, dtype: torch.dtype, fp8_max: float = 240.0) -> None:
     cfg = model.cfg
     ck = _Checkpoint(path)
-    materialize = getattr(model, "materialize", lambda mod: (lambda: None))
+    materialize = getattr(model, "materialize", lambda mod: lambda: None)
 
     def put_norm(param, name):
         """An RMSNorm weight."""
@@ -269,14 +330,24 @@ def _load_decoder(model: DecoderForCausalLM, path: str, dtype: torch.dtype, fp8_
             if isinstance(sp, LinearSpec):
                 linear_attn.load_mixer(layer, ck, pre, cfg, ar, an, dtype, blk, fp8_max)
             else:
-                mla.load_layer(layer, ck, pre, cfg, ar, dtype,
-                               lambda p_, s_, w_, sc_: _assign(p_, s_, w_, sc_, dtype, blk, fp8_max), _concat, put_norm)
+                mla.load_layer(
+                    layer,
+                    ck,
+                    pre,
+                    cfg,
+                    ar,
+                    dtype,
+                    lambda p_, s_, w_, sc_: _assign(p_, s_, w_, sc_, dtype, blk, fp8_max),
+                    _concat,
+                    put_norm,
+                )
             if layer.moe:
                 _load_experts(layer, ck, pre, cfg, r, n, dtype, fp8_max)
                 if layer.shared_gate_up is not None:  # mlp.shared_experts.*
                     sh, base = _part(cfg.moe_intermediate_size * cfg.n_shared_experts, r, n), pre + nm["shared"]
-                    w, sc = _concat([ck.linear(base + "gate_proj", sh, block=blk),
-                                     ck.linear(base + "up_proj", sh, block=blk)])
+                    w, sc = _concat(
+                        [ck.linear(base + "gate_proj", sh, block=blk), ck.linear(base + "up_proj", sh, block=blk)]
+                    )
                     _assign(layer.shared_gate_up, layer.shared_gate_up_scale, w, sc, dtype, blk, fp8_max)
                     w, sc = ck.linear(base + "down_proj", cols=sh, block=blk)
                     _assign(layer.shared_down, layer.shared_down_scale, w, sc, dtype, blk, fp8_max)
@@ -288,8 +359,9 @@ def _load_decoder(model: DecoderForCausalLM, path: str, dtype: torch.dtype, fp8_
                     moe_half.fill(layer, dtype)
             else:
                 im = _part(cfg.intermediate_size, r, n)
-                w, sc = _concat([ck.linear(pre + "mlp.gate_proj", im, block=blk),
-                                 ck.linear(pre + "mlp.up_proj", im, block=blk)])
+                w, sc = _concat(
+                    [ck.linear(pre + "mlp.gate_proj", im, block=blk), ck.linear(pre + "mlp.up_proj", im, block=blk)]
+                )
                 _assign(layer.gate_up, layer.gate_up_scale, w, sc, dtype, blk, fp8_max)
                 w, sc = ck.linear(pre + "mlp.down_proj", cols=im, block=blk)
                 _assign(layer.down, layer.down_scale, w, sc, dtype, blk, fp8_max)
@@ -304,8 +376,9 @@ def _load_decoder(model: DecoderForCausalLM, path: str, dtype: torch.dtype, fp8_
         layer_done()
 
 
-def _load_experts(layer, ck: _Checkpoint, pre: str, cfg: ModelConfig, r: int, n: int, dtype,
-                  fp8_max: float = 240.0) -> None:
+def _load_experts(
+    layer, ck: _Checkpoint, pre: str, cfg: ModelConfig, r: int, n: int, dtype, fp8_max: float = 240.0
+) -> None:
     """The hub checkpoint names each expert (mlp.experts.{e}.gate_proj.weight ...); transformers 5
     saves them fused as 3-D tensors (mlp.experts.gate_up_proj [E, 2I, H], gate rows first,
     and mlp.experts.down_proj [E, H, I]). Accept both; shard I across tensor-parallel ranks.
@@ -320,16 +393,31 @@ def _load_experts(layer, ck: _Checkpoint, pre: str, cfg: ModelConfig, r: int, n:
     bk = cfg.quant_expert_block
     if m + "gate_up_proj" in ck:
         gu = ck.get(m + "gate_up_proj")
-        _assign_experts(layer, torch.cat([gu[:, sl], gu[:, I:][:, sl]], dim=1), None,
-                        ck.get(m + "down_proj")[:, :, sl], None, dtype, bk, fp8_max)
+        _assign_experts(
+            layer,
+            torch.cat([gu[:, sl], gu[:, I:][:, sl]], dim=1),
+            None,
+            ck.get(m + "down_proj")[:, :, sl],
+            None,
+            dtype,
+            bk,
+            fp8_max,
+        )
         return
     for e in range(E):
         g, gs = ck.linear(f"{m}{e}.gate_proj", sl, block=bk)
         u, us = ck.linear(f"{m}{e}.up_proj", sl, block=bk)
         d, ds = ck.linear(f"{m}{e}.down_proj", cols=sl, block=bk)
         gus = torch.cat([gs, us]) if gs is not None else None
-        _assign(_Row(layer.w_gu, e), _Row(layer.w_gu_scale, e) if layer.w_gu_scale is not None else None,
-                torch.cat([g, u]), gus, dtype, bk, fp8_max)
+        _assign(
+            _Row(layer.w_gu, e),
+            _Row(layer.w_gu_scale, e) if layer.w_gu_scale is not None else None,
+            torch.cat([g, u]),
+            gus,
+            dtype,
+            bk,
+            fp8_max,
+        )
         _assign(*_down(layer, e), d, ds, dtype, bk, fp8_max)
 
 
@@ -348,6 +436,14 @@ def _down(layer, e: int):
 
 def _assign_experts(layer, gu, gus, down, downs, dtype, bk, fp8_max, row_group: int | None = None) -> None:
     for e in range(gu.shape[0]):
-        _assign(_Row(layer.w_gu, e), _Row(layer.w_gu_scale, e) if layer.w_gu_scale is not None else None,
-                gu[e], gus[e] if gus is not None else None, dtype, bk, fp8_max, row_group)
+        _assign(
+            _Row(layer.w_gu, e),
+            _Row(layer.w_gu_scale, e) if layer.w_gu_scale is not None else None,
+            gu[e],
+            gus[e] if gus is not None else None,
+            dtype,
+            bk,
+            fp8_max,
+            row_group,
+        )
         _assign(*_down(layer, e), down[e], downs[e] if downs is not None else None, dtype, bk, fp8_max, row_group)

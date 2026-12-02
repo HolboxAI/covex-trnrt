@@ -5,13 +5,17 @@ Reproducible Gate 2 v1 and v2 measurements for **Amazon Ergo** (`Amazon-FMR/Ergo
 ## Files
 
 - Model definition and `TP=64` sharding math: [`trnrt/models/ergo.py`](../trnrt/models/ergo.py)
+- Real-weight lazy mmap loader and `24 GiB/core` HBM auditor: [`trnrt/models/ergo_loader.py`](../trnrt/models/ergo_loader.py)
+- 64-layer `TP=N` engine (prefill, sliding-window/global KV cache, 16-token greedy generation): [`trnrt/models/ergo_engine.py`](../trnrt/models/ergo_engine.py)
 - NKI MXFP4 MoE v1 & v2 FP8-rebased skewed-ring kernels: [`trnrt/kernels/ergo_moe_mxfp4.py`](../trnrt/kernels/ergo_moe_mxfp4.py)
 - NKI GQA local/global prefill and KV-cache decode kernels: [`trnrt/kernels/ergo_gqa.py`](../trnrt/kernels/ergo_gqa.py)
-- Unit and `nki.simulate` parity tests (`18` tests): [`tests/test_ergo_mxfp4.py`](../tests/test_ergo_mxfp4.py)
+- Unit and `nki.simulate` parity tests: [`tests/test_ergo_mxfp4.py`](../tests/test_ergo_mxfp4.py)
+- Loader, wiring, and 16-token greedy parity tests: [`tests/test_ergo_engine.py`](../tests/test_ergo_engine.py)
 - Gate 1 / Gate 2 compile + `64`-rank device harness: [`tools/bench_ergo_gate1_trn2.py`](../tools/bench_ergo_gate1_trn2.py)
 - Machine-readable Gate 2 v1 summary: [`docs/ergo_gate2_v1_results.json`](ergo_gate2_v1_results.json)
 - Machine-readable Gate 2 v2 + standalone v1/v2 comparison summary: [`docs/ergo_gate2_v2_results.json`](ergo_gate2_v2_results.json)
 - Machine-readable Gate 2 v3 compile verification (`12` NEFFs, `0` spills): [`docs/ergo_gate2_v3_compile.json`](ergo_gate2_v3_compile.json)
+- Machine-readable `T=2048` prefill compile verification (`8` NEFFs, `0` spills): [`docs/ergo_prefill_compile.json`](ergo_prefill_compile.json)
 
 ## Gate 2 Reproduction Commands
 
@@ -130,3 +134,37 @@ Based on the chained v2 numbers (`c1 = 54.25 ms`, `c16 = 140.67 ms`), the standa
 | `standalone_gqa` | `B=1, KV=8192` | 84,234 | 1.84 | 354 | 693 | 0 / 0 / 0 |
 | `standalone_gqa` | `B=1, KV=131072` | 465,265 | 3.12 | 5,274 | 10,533 | 0 / 0 / 0 |
 | `standalone_gqa` | `B=16, KV=8192` | 482,867 | 3.09 | 5,300 | 10,600 | 0 / 0 / 0 |
+
+---
+
+## Real `Amazon-FMR/Ergo` Layer-1 Verification & `T=2048` Prefill Compile
+
+### 1. Real Checkpoint Layer-1 (`layers.1`, `E=256`, `TP=64`) MXFP4 v2 Parity & HBM Audit
+
+Verified directly on published weights (`model-00001`, `model-00002`, and `model-00003-of-00065.safetensors`):
+
+- `v2` pack shape: `[256, 128, 8448]` (`264.0 MiB` per layer per core, `4.318 s` CPU pack time)
+- Exact FP8-rebased tiles: **`3,145,728 / 3,145,728`** (`100.0%` exact)
+- Original `v1` dequantized MXFP4 vs `v2` FP8-rebased routed MoE reference parity on real `layers.1` rank-0 weights:
+  - `B=1` (`8` experts): `rel_l2 = 0.002321`, `max_abs = 0.000791`
+  - `B=16` (`82` distinct experts): `rel_l2 = 0.002216`, `max_abs = 0.002396`
+
+| Component (`TP=64`, `24.0 GiB/core` Trn2 HBM) | Projected Size (`GiB/core`) | Notes |
+|---|---:|---|
+| Routed MXFP4 `v2` blobs (`63` layers) | 16.242 | `264.0 MiB` per layer (`[256, 128, 8448]`) |
+| Replicated `expert_output_norm.scale` (`F32`, `63` layers) | 0.492 | `256 * 8192 * 4 B` per layer |
+| Other weights (vocab-parallel `F32` embed + `BF16` head + layer-0 dense + shared + attn + norms) | 1.211 | `tok_embeddings` `F32`, `output` `BF16` |
+| **Total weights** | **17.945** | **`6.055 GiB/core` headroom before KV** |
+| KV cache (`C16`, `ctx=8192`, `BF16`) | 1.188 | `16` global layers store `8192`; `48` local store `512` (`0.594 GiB` in FP8) |
+
+### 2. `T=2048` Prefill `nki.simulate` Parity & Zero-Spill `.neff` Compile (`neuronx-cc` SDK 2.32)
+
+- Container tests (`pytest -v tests/test_ergo_mxfp4.py tests/test_ergo_engine.py`): `24 passed`
+- `cpu-check` (`nki.simulate`, `LNC=2`): `gqa_prefill_rel_l2` = `0.001721` (`local_s640`) and `0.001726` (`global_s640`), `parity_pass: true`
+- `cpu-compile --include-prefill --prefill-len 2048 --prefill-ffn-chunk 16` (`38.352 s`, all `8` graphs `0 / 0 / 0` SB/PSUM/DRAM spills):
+
+| Kind | Sequence / Chunk | NEFF Bytes | Wall (s) | `curbb_max` | `curbb_sum` | SB / PSUM / DRAM Spills |
+|---|---|---:|---:|---:|---:|---|
+| `prefill_attn_local` (`W=512`) | `T=2048` | 200,469 | 3.23 | 817 | 1,592 | 0 / 0 / 0 |
+| `prefill_attn_global` (NoPE) | `T=2048` | 240,346 | 2.87 | 1,576 | 2,984 | 0 / 0 / 0 |
+| `prefill_ffn_chunk` (`v2`) | `chunk=16` (`T=2048`) | 445,347 | 6.00 | 6,608 | 13,610 | 0 / 0 / 0 |

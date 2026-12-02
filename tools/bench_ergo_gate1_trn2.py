@@ -26,10 +26,14 @@ from trnrt.kernels.ergo_gqa import (
     HEAD_DIM,
     KV_BLOCK,
     build_decode_kv_mask,
+    build_prefill_tile_masks,
     ergo_gqa_decode_kernel,
     ergo_gqa_decode_torch_ref,
+    ergo_gqa_prefill_kernel,
+    ergo_gqa_rank_torch_ref,
     pack_kv_cache_blocks,
     run_ergo_gqa_decode,
+    run_ergo_gqa_prefill,
 )
 from trnrt.kernels.ergo_moe_mxfp4 import (
     V2_GROUP_DEFAULT,
@@ -53,7 +57,8 @@ from trnrt.models.ergo import (
     route_ergo_topk,
 )
 
-GQA_REV = kernel_rev(ergo_gqa.__file__, "    def ergo_gqa_decode_kernel(", "    ergo_gqa_decode_kernel = None")
+GQA_REV = kernel_rev(ergo_gqa.__file__, "    def ergo_gqa_decode_kernel(", "    def ergo_gqa_prefill_kernel(")
+PREFILL_REV = kernel_rev(ergo_gqa.__file__, "    def ergo_gqa_prefill_kernel(", "    ergo_gqa_prefill_kernel = None")
 MOE_REV = kernel_rev(ergo_moe_mxfp4.__file__, "    def ergo_moe_mxfp4_kernel(", "    def ergo_moe_mxfp4_v2_kernel(")
 MOE_V2_REV = kernel_rev(
     ergo_moe_mxfp4.__file__,
@@ -109,6 +114,8 @@ def _build_synthetic_rank_shard(
     packed["shared_norm"] = torch.ones((hidden_dim,), dtype=torch.float32)
     packed["wqkv"] = (torch.randn((3 * HEAD_DIM, hidden_dim), generator=gen) * 0.02).to(torch.bfloat16)
     packed["wo"] = (torch.randn((hidden_dim, HEAD_DIM), generator=gen) * 0.02).to(torch.bfloat16)
+    packed["q_norm"] = torch.ones((HEAD_DIM,), dtype=torch.float32)
+    packed["k_norm"] = torch.ones((HEAD_DIM,), dtype=torch.float32)
     return packed
 
 
@@ -346,6 +353,125 @@ class ErgoStandaloneMoELayer(nn.Module):
         return _call_routed_moe(self, x_bf16, idx_i32, self.cfg.num_experts_per_tok, self.moe_version)
 
 
+class ErgoPrefillAttnLayer(nn.Module):
+    """Single TP=64 GQA prefill attention layer (QKV + RMSNorm + RoPE + NKI prefill + Wo + AllReduce)."""
+
+    def __init__(
+        self,
+        cfg: ErgoConfig,
+        shard: dict[str, torch.Tensor],
+        *,
+        tp_world: int,
+        is_local: bool,
+    ) -> None:
+        super().__init__()
+        if ergo_gqa_prefill_kernel is None:
+            raise RuntimeError("nki package is required for Ergo prefill bench")
+        self.cfg = cfg
+        self.is_local = bool(is_local)
+        self.window_blks = cfg.local_attention_window // KV_BLOCK
+        self.attn_scale = float(HEAD_DIM**-0.5)
+        if not self.is_local and cfg.global_attention_scale is not None:
+            self.attn_scale *= float(cfg.global_attention_scale)
+        self.group = list(range(tp_world))
+        self.register_buffer("wqkv", shard["wqkv"].clone())
+        self.register_buffer("wo", shard["wo"].clone())
+        self.register_buffer("q_norm", shard["q_norm"].float().clone())
+        self.register_buffer("k_norm", shard["k_norm"].float().clone())
+
+    def forward(
+        self,
+        x_bf16: torch.Tensor,  # [T, H]
+        cos: torch.Tensor,  # [T, 64]
+        sin: torch.Tensor,  # [T, 64]
+        diag_mask: torch.Tensor,  # [128, 128]
+        win_mask: torch.Tensor,  # [128, 128]
+    ) -> torch.Tensor:
+        import torch.distributed._functional_collectives as funcol
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from trnrt import platform
+        from trnrt.models.ergo import apply_gptj_rope
+
+        seq = x_bf16.shape[0]
+        n_blk = seq // KV_BLOCK
+        qkv = F.linear(x_bf16, self.wqkv)
+        q, k, v = qkv.split((HEAD_DIM, HEAD_DIM, HEAD_DIM), dim=-1)
+        q = F.rms_norm(q.view(1, seq, 1, HEAD_DIM), (HEAD_DIM,), self.q_norm, self.cfg.rms_norm_eps).to(torch.bfloat16)
+        k = F.rms_norm(k.view(1, seq, 1, HEAD_DIM), (HEAD_DIM,), self.k_norm, self.cfg.rms_norm_eps).to(torch.bfloat16)
+        v = v.view(seq, HEAD_DIM)
+        if self.is_local:
+            q = apply_gptj_rope(q, cos[None, :, :], sin[None, :, :])
+            k = apply_gptj_rope(k, cos[None, :, :], sin[None, :, :])
+        q_blks = q.view(n_blk, KV_BLOCK, HEAD_DIM).permute(0, 2, 1).contiguous()
+        k_blks = k.view(n_blk, KV_BLOCK, HEAD_DIM).permute(0, 2, 1).contiguous()
+        v_blks = v.view(n_blk, KV_BLOCK, HEAD_DIM).contiguous()
+        ctx = wrap_nki(ergo_gqa_prefill_kernel)[platform.nki_grid()](
+            q_blocks=q_blks,
+            k_blocks=k_blks,
+            v_blocks=v_blks,
+            diag_mask_f32=diag_mask,
+            win_mask_f32=win_mask,
+            scale_f32=self.attn_scale,
+            is_local=1 if self.is_local else 0,
+            window_blks=self.window_blks,
+            rev=PREFILL_REV,
+        )
+        attn_partial = funcol.all_reduce(F.linear(ctx.view(seq, HEAD_DIM), self.wo), "sum", self.group)
+        return x_bf16 + attn_partial
+
+
+class ErgoPrefillFFNChunkLayer(nn.Module):
+    """Single TP=64 MoE+shared FFN chunk layer with coalesced AllReduce for chunked prefill."""
+
+    def __init__(
+        self,
+        cfg: ErgoConfig,
+        shard: dict[str, torch.Tensor],
+        tables: dict[str, torch.Tensor] | None,
+        *,
+        tp_world: int,
+        moe_version: str = "v2",
+    ) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.moe_version = moe_version
+        _validate_moe_version(moe_version)
+        self.group = list(range(tp_world))
+        _register_moe_buffers(self, shard, tables, moe_version)
+        self.register_buffer("gate_kernel", shard["gate_kernel"].clone())
+        self.register_buffer("router_bias", shard["router_bias"].clone())
+        self.register_buffer("shared_up_proj", shard["shared_up_proj"].clone())
+        self.register_buffer("shared_down_proj", shard["shared_down_proj"].clone())
+        self.register_buffer("expert_output_norm_scale", shard["expert_output_norm_scale"].float().clone())
+        self.register_buffer("shared_norm", shard["shared_norm"].float().clone())
+
+    def forward(self, h_mid: torch.Tensor) -> torch.Tensor:
+        import torch.distributed._functional_collectives as funcol
+
+        h_dim = h_mid.shape[1]
+        weights, idx = route_ergo_topk(
+            h_mid,
+            self.gate_kernel,
+            self.router_bias,
+            self.cfg.num_experts_per_tok,
+            self.cfg.moe_routed_scaling_factor,
+        )
+        partials = _call_routed_moe(self, h_mid, idx, self.cfg.num_experts_per_tok, self.moe_version)
+        su = h_mid @ self.shared_up_proj
+        sa = F.relu(su.float()).square().to(torch.bfloat16)
+        shared_local = (sa @ self.shared_down_proj).unsqueeze(1)
+        top_k = self.cfg.num_experts_per_tok
+        ffn_reduced = funcol.all_reduce(torch.cat((partials, shared_local), dim=1), "sum", self.group)
+        expert_partial = ffn_reduced[:, :top_k, :]
+        shared_partial = ffn_reduced[:, top_k, :]
+        flat_normed = F.rms_norm(expert_partial.float(), (h_dim,), None, self.cfg.rms_norm_eps)
+        exp_scales = self.expert_output_norm_scale[idx].float()
+        routed_out = torch.sum((flat_normed * exp_scales).to(torch.bfloat16).float() * weights.unsqueeze(-1), dim=1)
+        shared_out = F.rms_norm(shared_partial.float(), (h_dim,), self.shared_norm.float(), self.cfg.rms_norm_eps)
+        return h_mid + (routed_out + shared_out).to(torch.bfloat16)
+
+
 def run_cpu_check(
     meta_config: Path,
     *,
@@ -461,12 +587,45 @@ def run_cpu_check(
         sim_a = run_ergo_gqa_decode(qd, kc, vc, lens, shard0["wo"], is_local=is_local, window=512, simulate=True)
         gqa_rels[label] = _rel_l2(sim_a, ref_a)
 
+    gqa_prefill_rels: dict[str, float] = {}
+    for is_local in (True, False):
+        seq_p = 640
+        xp = torch.randn(seq_p, hidden_dim, dtype=torch.bfloat16) * 0.1
+        cos_p = torch.randn(seq_p, HEAD_DIM // 2, dtype=torch.float32) * 0.5
+        sin_p = torch.randn(seq_p, HEAD_DIM // 2, dtype=torch.float32) * 0.5
+        label = "local_s640" if is_local else "global_s640"
+        ref_p = ergo_gqa_rank_torch_ref(
+            xp,
+            shard0["wqkv"],
+            shard0["wo"],
+            shard0["q_norm"],
+            shard0["k_norm"],
+            cos_p if is_local else None,
+            sin_p if is_local else None,
+            is_local=is_local,
+            window=512,
+        )
+        sim_p = run_ergo_gqa_prefill(
+            xp,
+            shard0["wqkv"],
+            shard0["wo"],
+            shard0["q_norm"],
+            shard0["k_norm"],
+            cos_p if is_local else None,
+            sin_p if is_local else None,
+            is_local=is_local,
+            window=512,
+            simulate=True,
+        )
+        gqa_prefill_rels[label] = _rel_l2(sim_p, ref_p)
+
     max_moe_err = max(
         *moe_rels_v1.values(),
         *moe_rels_v2_vs_v2ref.values(),
         *moe_rels_v2_vs_v1ref.values(),
         *moe_rels_v2_vs_v1sim.values(),
     )
+    max_gqa_err = max(*gqa_rels.values(), *gqa_prefill_rels.values())
     return {
         "mode": "cpu-check",
         "nki_backend": nki_backend,
@@ -490,7 +649,8 @@ def run_cpu_check(
         "moe_v2_rel_l2_vs_v1sim": moe_rels_v2_vs_v1sim,
         "moe_max_rel_l2": max_moe_err,
         "gqa_decode_rel_l2": gqa_rels,
-        "parity_pass": max_moe_err < 0.015 and max(gqa_rels.values()) < 0.015,
+        "gqa_prefill_rel_l2": gqa_prefill_rels,
+        "parity_pass": max_moe_err < 0.015 and max_gqa_err < 0.015,
     }
 
 
@@ -548,6 +708,9 @@ def run_cpu_compile(
     moe_version: str = "v2",
     include_standalone_moe: bool = False,
     include_standalone_gqa: bool = False,
+    include_prefill: bool = False,
+    prefill_len: int = 2048,
+    prefill_ffn_chunk: int = 16,
 ) -> tuple[int, dict]:
     from trnrt import platform
     from trnrt.compile import cache
@@ -644,6 +807,49 @@ def run_cpu_compile(
                 "kv_len": length,
             }
 
+    if include_prefill:
+        for is_local in (True, False):
+            attn_mod = ErgoPrefillAttnLayer(cfg, shard, tp_world=world_size, is_local=is_local).to(dev)
+            attn_compiled = _compile_layer(attn_mod, backend())
+            xp = torch.empty(prefill_len, cfg.hidden_size, dtype=torch.bfloat16, device=dev)
+            cos_p = torch.empty(prefill_len, HEAD_DIM // 2, dtype=torch.float32, device=dev)
+            sin_p = torch.empty(prefill_len, HEAD_DIM // 2, dtype=torch.float32, device=dev)
+            dmask = torch.empty(KV_BLOCK, KV_BLOCK, dtype=torch.float32, device=dev)
+            wmask = torch.empty(KV_BLOCK, KV_BLOCK, dtype=torch.float32, device=dev)
+            before = set(CAPTURED)
+            with torch.no_grad():
+                attn_compiled(xp, cos_p, sin_p, dmask, wmask)
+            added = list(set(CAPTURED) - before)
+            if len(added) != 1:
+                raise RuntimeError(f"Expected one graph for prefill attn is_local={is_local}")
+            key_to_meta[added[0]] = {
+                "kind": "prefill_attn_local" if is_local else "prefill_attn_global",
+                "moe_version": moe_version,
+                "batch": prefill_len,
+                "kv_len": prefill_len,
+            }
+        ffn_mod = ErgoPrefillFFNChunkLayer(
+            cfg,
+            shard,
+            tables_meta if moe_version == "v1" else None,
+            tp_world=world_size,
+            moe_version=moe_version,
+        ).to(dev)
+        ffn_compiled = _compile_layer(ffn_mod, backend())
+        xf = torch.empty(prefill_ffn_chunk, cfg.hidden_size, dtype=torch.bfloat16, device=dev)
+        before = set(CAPTURED)
+        with torch.no_grad():
+            ffn_compiled(xf)
+        added = list(set(CAPTURED) - before)
+        if len(added) != 1:
+            raise RuntimeError(f"Expected one graph for prefill ffn chunk={prefill_ffn_chunk}")
+        key_to_meta[added[0]] = {
+            "kind": "prefill_ffn_chunk",
+            "moe_version": moe_version,
+            "batch": prefill_ffn_chunk,
+            "kv_len": prefill_len,
+        }
+
     keys = list(CAPTURED)
     root = Path(cache.local_root(str(cache_dir.resolve())))
 
@@ -674,6 +880,9 @@ def run_cpu_compile(
             "moe_version": moe_version,
             "include_standalone_moe": include_standalone_moe,
             "include_standalone_gqa": include_standalone_gqa,
+            "include_prefill": include_prefill,
+            "prefill_len": prefill_len,
+            "prefill_ffn_chunk": prefill_ffn_chunk,
             "status": "compile_failed",
             "entries": results,
             "cases": cases,
@@ -689,6 +898,9 @@ def run_cpu_compile(
         "moe_version": moe_version,
         "include_standalone_moe": include_standalone_moe,
         "include_standalone_gqa": include_standalone_gqa,
+        "include_prefill": include_prefill,
+        "prefill_len": prefill_len,
+        "prefill_ffn_chunk": prefill_ffn_chunk,
         "entries": results,
         "status": "artifacts_ready",
         "spill_status": "zero_spills" if zero_spills else "spills_detected",
@@ -788,6 +1000,9 @@ def run_device_bench(
     moe_version: str = "v2",
     include_standalone_moe: bool = False,
     include_standalone_gqa: bool = False,
+    include_prefill: bool = False,
+    prefill_len: int = 2048,
+    prefill_ffn_chunk: int = 16,
 ) -> tuple[int, dict]:
     from trnrt import platform
     from trnrt.engine import tp
@@ -921,6 +1136,90 @@ def run_device_bench(
                     chain_feedback_arg0=False,
                 )
 
+        prefill_summary: dict[str, object] = {}
+        if include_prefill:
+            attn_local_compiled = _compile_layer(
+                ErgoPrefillAttnLayer(cfg, shard, tp_world=world_size, is_local=True).to(dev), backend_fn
+            )
+            attn_global_compiled = _compile_layer(
+                ErgoPrefillAttnLayer(cfg, shard, tp_world=world_size, is_local=False).to(dev), backend_fn
+            )
+            ffn_chunk_compiled = _compile_layer(
+                ErgoPrefillFFNChunkLayer(
+                    cfg,
+                    shard,
+                    tables_cpu if moe_version == "v1" else None,
+                    tp_world=world_size,
+                    moe_version=moe_version,
+                ).to(dev),
+                backend_fn,
+            )
+            rng_p = torch.Generator().manual_seed(301)
+            xp_d = torch.randn(prefill_len, cfg.hidden_size, dtype=torch.bfloat16, generator=rng_p).to(dev)
+            cos_p = torch.randn(prefill_len, HEAD_DIM // 2, dtype=torch.float32, generator=rng_p).to(dev)
+            sin_p = torch.randn(prefill_len, HEAD_DIM // 2, dtype=torch.float32, generator=rng_p).to(dev)
+            diag_m, win_m = build_prefill_tile_masks()
+            diag_d = diag_m.to(dev)
+            win_d = win_m.to(dev)
+            xf_d = torch.randn(prefill_ffn_chunk, cfg.hidden_size, dtype=torch.bfloat16, generator=rng_p).to(dev)
+            p_chain = min(chain, 4)
+            attn_local_us = _sync_bench_step(
+                attn_local_compiled,
+                xp_d,
+                cos_p,
+                sin_p,
+                diag_d,
+                win_d,
+                warmup=warmup,
+                iters=iters,
+                chain=p_chain,
+                label=f"prefill_attn_local_t{prefill_len}",
+                chain_feedback_arg0=False,
+            )
+            attn_global_us = _sync_bench_step(
+                attn_global_compiled,
+                xp_d,
+                cos_p,
+                sin_p,
+                diag_d,
+                win_d,
+                warmup=warmup,
+                iters=iters,
+                chain=p_chain,
+                label=f"prefill_attn_global_t{prefill_len}",
+                chain_feedback_arg0=False,
+            )
+            ffn_chunk_us = _sync_bench_step(
+                ffn_chunk_compiled,
+                xf_d,
+                warmup=warmup,
+                iters=iters,
+                chain=p_chain,
+                label=f"prefill_ffn_chunk_{prefill_ffn_chunk}",
+                chain_feedback_arg0=False,
+            )
+            n_chunks = prefill_len // prefill_ffn_chunk
+            proj_prefill: dict[str, dict[str, float]] = {}
+            for key in ("median_us", "back_to_back_median_us"):
+                loc_ms = (attn_local_us[key] + n_chunks * ffn_chunk_us[key]) / 1000.0
+                glb_ms = (attn_global_us[key] + n_chunks * ffn_chunk_us[key]) / 1000.0
+                tot_ms = 48.0 * loc_ms + 16.0 * glb_ms
+                proj_prefill[key] = {
+                    "local_layer_ms": round(loc_ms, 3),
+                    "global_layer_ms": round(glb_ms, 3),
+                    "projected_64layer_ms": round(tot_ms, 2),
+                    "ms_per_token": round(tot_ms / prefill_len, 4),
+                }
+            prefill_summary = {
+                "prefill_len": prefill_len,
+                "prefill_ffn_chunk": prefill_ffn_chunk,
+                "n_ffn_chunks": n_chunks,
+                "attn_local_us": attn_local_us,
+                "attn_global_us": attn_global_us,
+                "ffn_chunk_us": ffn_chunk_us,
+                "projection": proj_prefill,
+            }
+
         metrics = (
             ("median_us", "chained_median_us", "step_chain_median_us")
             if step_chain > 0
@@ -965,6 +1264,8 @@ def run_device_bench(
             payload["routing_stats"] = routing_stats
         if include_standalone_gqa:
             payload["standalone_gqa_us"] = standalone_gqa_results
+        if include_prefill:
+            payload["prefill"] = prefill_summary
         return (0 if within_budget else 1), payload
     finally:
         dist.destroy_process_group()
@@ -992,6 +1293,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--moe-version", choices=("v1", "v2"), default="v2")
     ap.add_argument("--include-standalone-moe", action="store_true")
     ap.add_argument("--include-standalone-gqa", action="store_true")
+    ap.add_argument("--include-prefill", action="store_true")
+    ap.add_argument("--prefill-len", type=int, default=2048)
+    ap.add_argument("--prefill-ffn-chunk", type=int, default=16)
     args = ap.parse_args(argv)
     if args.mode == "cpu-check":
         os.environ.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
@@ -1011,6 +1315,9 @@ def main(argv: list[str] | None = None) -> int:
             moe_version=args.moe_version,
             include_standalone_moe=args.include_standalone_moe,
             include_standalone_gqa=args.include_standalone_gqa,
+            include_prefill=args.include_prefill,
+            prefill_len=args.prefill_len,
+            prefill_ffn_chunk=args.prefill_ffn_chunk,
         )
     else:
         rc, res = run_device_bench(
@@ -1025,6 +1332,9 @@ def main(argv: list[str] | None = None) -> int:
             moe_version=args.moe_version,
             include_standalone_moe=args.include_standalone_moe,
             include_standalone_gqa=args.include_standalone_gqa,
+            include_prefill=args.include_prefill,
+            prefill_len=args.prefill_len,
+            prefill_ffn_chunk=args.prefill_ffn_chunk,
         )
 
     res["elapsed_s"] = round(time.perf_counter() - t0, 3)

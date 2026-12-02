@@ -14,6 +14,7 @@ from trnrt.kernels.ergo_gqa import (
     ergo_gqa_decode_torch_ref,
     ergo_gqa_rank_torch_ref,
     run_ergo_gqa_decode,
+    run_ergo_gqa_prefill,
     run_ergo_gqa_rank,
 )
 from trnrt.kernels.ergo_moe_mxfp4 import (
@@ -405,6 +406,54 @@ def test_nki_gqa_decode_kv_cache_parity(bsz: int, s_kv: int, is_local: bool):
     ref = ergo_gqa_decode_torch_ref(q, k_cache, v_cache, kv_lens, wo, is_local=is_local, window=512)
     sim = run_ergo_gqa_decode(q, k_cache, v_cache, kv_lens, wo, is_local=is_local, window=512, simulate=True)
     assert _rel_l2(sim, ref) < 0.01
+
+
+@pytest.mark.parametrize(
+    ("seq_len", "is_local"),
+    [
+        (256, True),
+        (640, True),
+        (640, False),
+    ],
+)
+def test_nki_gqa_prefill_parity(seq_len: int, is_local: bool):
+    """Verify 128x128 flash-attention NKI prefill kernel matches Torch reference for local W=512 and global."""
+    pytest.importorskip("nki")
+    torch.manual_seed(131 + seq_len + int(is_local))
+    cfg = _tiny_cfg()
+    attn = ErgoAttention(cfg, layer_idx=0 if is_local else 3)
+    sh = attn.shard_weights_tp64(0)
+    x = torch.randn(seq_len, cfg.hidden_size, dtype=torch.bfloat16) * 0.1
+    pos = torch.arange(seq_len, dtype=torch.long)
+    cos, sin = attn.rotary.cos_sin(pos)
+    ref = ergo_gqa_rank_torch_ref(
+        x,
+        sh["wqkv"],
+        sh["wo"],
+        sh["q_norm"],
+        sh["k_norm"],
+        cos if is_local else None,
+        sin if is_local else None,
+        is_local=is_local,
+        window=512,
+        eps=cfg.rms_norm_eps,
+        scaling=attn.scaling,
+    )
+    sim = run_ergo_gqa_prefill(
+        x,
+        sh["wqkv"],
+        sh["wo"],
+        sh["q_norm"],
+        sh["k_norm"],
+        cos if is_local else None,
+        sin if is_local else None,
+        is_local=is_local,
+        window=512,
+        eps=cfg.rms_norm_eps,
+        scaling=attn.scaling,
+        simulate=True,
+    )
+    assert _rel_l2(sim, ref) < 0.015
 
 
 def test_v2_packer_shape_guard_and_rebase_exactness():

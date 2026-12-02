@@ -455,8 +455,240 @@ if nki is not None:
 
         return out_hbm
 
+    @nki.jit
+    def ergo_gqa_prefill_kernel(
+        q_blocks,  # bf16 [N_q, 128_d, 128_q]
+        k_blocks,  # bf16 [N_k, 128_d, 128_k]
+        v_blocks,  # bf16 [N_k, 128_k, 128_d]
+        diag_mask_f32,  # float32 [128_q, 128_k]
+        win_mask_f32,  # float32 [128_q, 128_k]
+        scale_f32: float,
+        is_local: int = 0,
+        window_blks: int = 4,
+        rev: int = 0,
+    ):
+        """Causal / sliding-window flash-attention prefill kernel [N_q, 128_q, 128_d] for S divisible by 128.
+
+        Processes 128x128 Q/K/V blocks with a 2-slot K/V SBUF prefetch ring, online softmax in FP32,
+        and LNC=2 Q-tile sharding across both physical NeuronCores.
+        """
+        n_q = q_blocks.shape[0]
+        npg, pid = (nl.num_programs(axes=0), nl.program_id(axis=0)) if nl.program_ndim() else (1, 0)
+
+        out_hbm = nl.ndarray((n_q, KV_BLOCK, HEAD_DIM), dtype=nl.bfloat16, buffer=nl.shared_hbm)
+
+        q_sb = nl.ndarray((HEAD_DIM, KV_BLOCK), dtype=nl.bfloat16, buffer=nl.sbuf)
+        k_ring = (
+            nl.ndarray((HEAD_DIM, KV_BLOCK), dtype=nl.bfloat16, buffer=nl.sbuf),
+            nl.ndarray((HEAD_DIM, KV_BLOCK), dtype=nl.bfloat16, buffer=nl.sbuf),
+        )
+        v_ring = (
+            nl.ndarray((KV_BLOCK, HEAD_DIM), dtype=nl.bfloat16, buffer=nl.sbuf),
+            nl.ndarray((KV_BLOCK, HEAD_DIM), dtype=nl.bfloat16, buffer=nl.sbuf),
+        )
+        diag_sb = nl.ndarray((KV_BLOCK, KV_BLOCK), dtype=nl.float32, buffer=nl.sbuf)
+        win_sb = nl.ndarray((KV_BLOCK, KV_BLOCK), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=diag_sb, src=diag_mask_f32)
+        if is_local != 0:
+            nisa.dma_copy(dst=win_sb, src=win_mask_f32)
+
+        sc_p = nl.ndarray((KV_BLOCK, KV_BLOCK), dtype=nl.float32, buffer=nl.psum)
+        sc_sb = nl.ndarray((KV_BLOCK, KV_BLOCK), dtype=nl.float32, buffer=nl.sbuf)
+        blk_max = nl.ndarray((KV_BLOCK, 1), dtype=nl.float32, buffer=nl.sbuf)
+        new_max = nl.ndarray((KV_BLOCK, 1), dtype=nl.float32, buffer=nl.sbuf)
+        diff_m = nl.ndarray((KV_BLOCK, 1), dtype=nl.float32, buffer=nl.sbuf)
+        alpha = nl.ndarray((KV_BLOCK, 1), dtype=nl.float32, buffer=nl.sbuf)
+        shifted = nl.ndarray((KV_BLOCK, KV_BLOCK), dtype=nl.float32, buffer=nl.sbuf)
+        probs = nl.ndarray((KV_BLOCK, KV_BLOCK), dtype=nl.float32, buffer=nl.sbuf)
+        blk_sum = nl.ndarray((KV_BLOCK, 1), dtype=nl.float32, buffer=nl.sbuf)
+        l_scaled = nl.ndarray((KV_BLOCK, 1), dtype=nl.float32, buffer=nl.sbuf)
+        probs_bf = nl.ndarray((KV_BLOCK, KV_BLOCK), dtype=nl.bfloat16, buffer=nl.sbuf)
+        probs_t_p = nl.ndarray((KV_BLOCK, KV_BLOCK), dtype=nl.bfloat16, buffer=nl.psum)
+        probs_t = nl.ndarray((KV_BLOCK, KV_BLOCK), dtype=nl.bfloat16, buffer=nl.sbuf)
+        pv_p = nl.ndarray((KV_BLOCK, HEAD_DIM), dtype=nl.float32, buffer=nl.psum)
+        pv_sb = nl.ndarray((KV_BLOCK, HEAD_DIM), dtype=nl.float32, buffer=nl.sbuf)
+        acc_scaled = nl.ndarray((KV_BLOCK, HEAD_DIM), dtype=nl.float32, buffer=nl.sbuf)
+
+        m_sb = nl.ndarray((KV_BLOCK, 1), dtype=nl.float32, buffer=nl.sbuf)
+        l_sb = nl.ndarray((KV_BLOCK, 1), dtype=nl.float32, buffer=nl.sbuf)
+        acc_sb = nl.ndarray((KV_BLOCK, HEAD_DIM), dtype=nl.float32, buffer=nl.sbuf)
+        inv_l = nl.ndarray((KV_BLOCK, 1), dtype=nl.float32, buffer=nl.sbuf)
+        out_bf = nl.ndarray((KV_BLOCK, HEAD_DIM), dtype=nl.bfloat16, buffer=nl.sbuf)
+
+        for qb in range(pid, n_q, npg):
+            nisa.dma_copy(dst=q_sb, src=q_blocks[qb, :, :])
+            nisa.memset(dst=m_sb, value=-1e9)
+            nisa.memset(dst=l_sb, value=0.0)
+            nisa.memset(dst=acc_sb, value=0.0)
+
+            kb_start = max(0, qb - window_blks) if is_local != 0 else 0
+            n_kv_blks = qb - kb_start + 1
+
+            for it in range(-1, n_kv_blks):
+                kl_off = it + 1
+                if 0 <= kl_off < n_kv_blks:
+                    kb_load = kb_start + kl_off
+                    slot = kl_off % 2
+                    nisa.dma_copy(dst=k_ring[slot], src=k_blocks[kb_load, :, :])
+                    nisa.dma_copy(dst=v_ring[slot], src=v_blocks[kb_load, :, :])
+
+                kc_off = it
+                if 0 <= kc_off < n_kv_blks:
+                    kb_cur = kb_start + kc_off
+                    slot = kc_off % 2
+                    nisa.nc_matmul(dst=sc_p, stationary=q_sb, moving=k_ring[slot], accumulate=False)
+                    nisa.tensor_scalar(dst=sc_sb, data=sc_p, op0=nl.multiply, operand0=float(scale_f32))
+                    if kb_cur == qb:
+                        nisa.tensor_tensor(dst=sc_sb, data1=sc_sb, data2=diag_sb, op=nl.add)
+                    elif is_local != 0 and (qb - kb_cur) == window_blks:
+                        nisa.tensor_tensor(dst=sc_sb, data1=sc_sb, data2=win_sb, op=nl.add)
+
+                    nisa.tensor_reduce(dst=blk_max, op=nl.max, data=sc_sb, axis=1)
+                    nisa.tensor_tensor(dst=new_max, data1=m_sb, data2=blk_max, op=nl.maximum)
+                    nisa.tensor_tensor(dst=diff_m, data1=m_sb, data2=new_max, op=nl.subtract)
+                    nisa.activation(dst=alpha, op=nl.exp, data=diff_m)
+
+                    nisa.tensor_scalar(dst=shifted, data=sc_sb, op0=nl.subtract, operand0=new_max)
+                    nisa.activation(dst=probs, op=nl.exp, data=shifted)
+                    nisa.tensor_reduce(dst=blk_sum, op=nl.add, data=probs, axis=1)
+
+                    nisa.tensor_tensor(dst=l_scaled, data1=l_sb, data2=alpha, op=nl.multiply)
+                    nisa.tensor_tensor(dst=l_sb, data1=l_scaled, data2=blk_sum, op=nl.add)
+                    nisa.tensor_copy(dst=m_sb, src=new_max)
+
+                    nisa.tensor_copy(dst=probs_bf, src=probs)
+                    nisa.nc_transpose(dst=probs_t_p, data=probs_bf)
+                    nisa.tensor_copy(dst=probs_t, src=probs_t_p)
+                    nisa.nc_matmul(dst=pv_p, stationary=probs_t, moving=v_ring[slot], accumulate=False)
+                    nisa.tensor_copy(dst=pv_sb, src=pv_p)
+
+                    nisa.tensor_scalar(dst=acc_scaled, data=acc_sb, op0=nl.multiply, operand0=alpha)
+                    nisa.tensor_tensor(dst=acc_sb, data1=acc_scaled, data2=pv_sb, op=nl.add)
+
+            nisa.reciprocal(dst=inv_l, data=l_sb)
+            nisa.tensor_scalar(dst=acc_sb, data=acc_sb, op0=nl.multiply, operand0=inv_l)
+            nisa.tensor_copy(dst=out_bf, src=acc_sb)
+            nisa.dma_copy(dst=out_hbm[qb, :, :], src=out_bf)
+
+        if npg > 1:
+            nisa.core_barrier(data=out_hbm, cores=(0, 1))
+
+        return out_hbm
+
 else:
     ergo_gqa_decode_kernel = None
+    ergo_gqa_prefill_kernel = None
+
+
+def build_prefill_tile_masks(device: torch.device | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return static 128x128 diag and sliding-window boundary float32 additive masks."""
+    idx = torch.arange(KV_BLOCK, device=device)
+    diag = torch.where(idx[:, None] >= idx[None, :], 0.0, -1e9).to(torch.float32)
+    win = torch.where(idx[:, None] < idx[None, :], 0.0, -1e9).to(torch.float32)
+    return diag.contiguous(), win.contiguous()
+
+
+def pack_prefill_qkv_blocks(
+    q_bf16: torch.Tensor,  # [S, 128]
+    k_bf16: torch.Tensor,  # [S, 128]
+    v_bf16: torch.Tensor,  # [S, 128]
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Pad S to a multiple of 128 and pack Q/K [N, 128_d, 128_s] and V [N, 128_s, 128_d]."""
+    seq = q_bf16.shape[0]
+    pad_seq = ((seq + KV_BLOCK - 1) // KV_BLOCK) * KV_BLOCK
+    if pad_seq != seq:
+        pad = pad_seq - seq
+        q_bf16 = F.pad(q_bf16, (0, 0, 0, pad))
+        k_bf16 = F.pad(k_bf16, (0, 0, 0, pad))
+        v_bf16 = F.pad(v_bf16, (0, 0, 0, pad))
+    n_blk = pad_seq // KV_BLOCK
+    q_blocks = q_bf16.to(torch.bfloat16).view(n_blk, KV_BLOCK, HEAD_DIM).permute(0, 2, 1).contiguous()
+    k_blocks = k_bf16.to(torch.bfloat16).view(n_blk, KV_BLOCK, HEAD_DIM).permute(0, 2, 1).contiguous()
+    v_blocks = v_bf16.to(torch.bfloat16).view(n_blk, KV_BLOCK, HEAD_DIM).contiguous()
+    return q_blocks, k_blocks, v_blocks, seq
+
+
+def run_ergo_gqa_prefill_qkv(
+    q_bf16: torch.Tensor,  # [S, 128]
+    k_bf16: torch.Tensor,  # [S, 128]
+    v_bf16: torch.Tensor,  # [S, 128]
+    wo: torch.Tensor,  # [H, 128]
+    *,
+    is_local: bool,
+    window: int = 512,
+    scaling: float | None = None,
+    simulate: bool = False,
+    grid: int = 2,
+) -> torch.Tensor:
+    """Execute one TP=64 Ergo prefill attention rank [S, H] for arbitrary seq len S."""
+    if nki is None:
+        raise RuntimeError(
+            "nki package is required for run_ergo_gqa_prefill_qkv; refusing silent fallback to torch reference"
+        )
+    if window % KV_BLOCK != 0:
+        raise ValueError(f"prefill kernel requires window divisible by {KV_BLOCK}, got {window}")
+    scale = (HEAD_DIM**-0.5) if scaling is None else float(scaling)
+    q_blocks, k_blocks, v_blocks, seq = pack_prefill_qkv_blocks(q_bf16, k_bf16, v_bf16)
+    diag_mask, win_mask = build_prefill_tile_masks(device=q_bf16.device)
+    win_blks = window // KV_BLOCK
+    local_flag = 1 if is_local else 0
+    if simulate:
+        import ml_dtypes
+
+        kern = ergo_gqa_prefill_kernel[grid] if grid > 1 else ergo_gqa_prefill_kernel
+        ctx_np = nki.simulate(kern)(
+            q_blocks.detach().float().numpy().astype(ml_dtypes.bfloat16),
+            k_blocks.detach().float().numpy().astype(ml_dtypes.bfloat16),
+            v_blocks.detach().float().numpy().astype(ml_dtypes.bfloat16),
+            diag_mask.detach().numpy(),
+            win_mask.detach().numpy(),
+            scale,
+            local_flag,
+            win_blks,
+        )
+        ctx = torch.from_numpy(ctx_np.astype(np.float32)).to(dtype=torch.bfloat16, device=q_bf16.device)
+    else:
+        ctx = ergo_gqa_prefill_kernel(q_blocks, k_blocks, v_blocks, diag_mask, win_mask, scale, local_flag, win_blks)
+    ctx_flat = ctx.reshape(-1, HEAD_DIM)[:seq]
+    return F.linear(ctx_flat, wo)
+
+
+def run_ergo_gqa_prefill(
+    x_bf16: torch.Tensor,
+    wqkv: torch.Tensor,
+    wo: torch.Tensor,
+    q_norm_w: torch.Tensor,
+    k_norm_w: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    *,
+    is_local: bool,
+    window: int = 512,
+    eps: float = 1e-12,
+    scaling: float | None = None,
+    simulate: bool = False,
+    grid: int = 2,
+) -> torch.Tensor:
+    """Compute QKV projections, RMSNorm, RoPE, and run ergo_gqa_prefill_kernel for [S, H]."""
+    seq = x_bf16.shape[0]
+    qkv = F.linear(x_bf16.to(torch.bfloat16), wqkv)
+    q, k, v = qkv.split((HEAD_DIM, HEAD_DIM, HEAD_DIM), dim=-1)
+    q = F.rms_norm(q.view(1, seq, 1, HEAD_DIM), (HEAD_DIM,), q_norm_w.float(), eps).to(torch.bfloat16)
+    k = F.rms_norm(k.view(1, seq, 1, HEAD_DIM), (HEAD_DIM,), k_norm_w.float(), eps).to(torch.bfloat16)
+    if is_local and cos is not None and sin is not None:
+        q = apply_gptj_rope(q, cos[None, :, :], sin[None, :, :])
+        k = apply_gptj_rope(k, cos[None, :, :], sin[None, :, :])
+    return run_ergo_gqa_prefill_qkv(
+        q.view(seq, HEAD_DIM),
+        k.view(seq, HEAD_DIM),
+        v.view(seq, HEAD_DIM),
+        wo,
+        is_local=is_local,
+        window=window,
+        scaling=scaling,
+        simulate=simulate,
+        grid=grid,
+    )
 
 
 def run_ergo_gqa_decode(

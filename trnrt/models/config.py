@@ -93,14 +93,18 @@ class ModelConfig:
     mtp_spec: AttnSpec | None = None
     mtp_prefix: str | None = None
     mtp_moe: bool = False
+    ergo: object | None = None
 
     def truncated(self, n: int) -> "ModelConfig":
         """The first n layers only (debugging a large checkpoint layer by layer)."""
         import dataclasses
 
         return dataclasses.replace(
-            self, num_layers=n, moe_layers=tuple(i for i in self.moe_layers if i < n),
-            attn_layers=self.attn_layers[:n] if self.attn_layers is not None else None)
+            self,
+            num_layers=n,
+            moe_layers=tuple(i for i in self.moe_layers if i < n),
+            attn_layers=self.attn_layers[:n] if self.attn_layers is not None else None,
+        )
 
     def is_quantized(self, module: str, expert: bool = False) -> bool:
         """`module` like "model.layers.3.mlp.shared_experts.gate_proj"."""
@@ -126,9 +130,84 @@ class ModelConfig:
         from . import glm5_next
 
         arch = (c.get("architectures") or [None])[0]
+        if arch == "ErgoForCausalLM":
+            return cls._ergo_from_config_dict(c, eos_ids)
         if arch not in glm5_next.ARCHITECTURES:
-            raise NotImplementedError(f"architecture {arch} is not supported (have {list(glm5_next.ARCHITECTURES)})")
+            raise NotImplementedError(
+                f"architecture {arch} is not supported (have {list(glm5_next.ARCHITECTURES) + ['ErgoForCausalLM']})"
+            )
         return glm5_next.config_from_hf(cls, c, eos_ids)
+
+    @classmethod
+    def _ergo_from_config_dict(cls, c: dict, eos_ids: tuple[int, ...] = ()) -> "ModelConfig":
+        import math
+
+        from .ergo import ErgoConfig
+
+        qcfg = c.get("quantization_config") or {}
+        ecfg = ErgoConfig(
+            vocab_size=int(c.get("vocab_size", 262144)),
+            hidden_size=int(c.get("hidden_size", 8192)),
+            num_hidden_layers=int(c.get("num_hidden_layers", 64)),
+            num_dense_blocks=int(c.get("num_dense_blocks", 1)),
+            first_dense_intermediate_size=int(c.get("first_dense_intermediate_size", 32768)),
+            moe_intermediate_size=int(c.get("moe_intermediate_size", 4096)),
+            shared_intermediate_size=int(c.get("shared_intermediate_size", 8192)),
+            num_experts=int(c.get("num_experts", 256)),
+            num_experts_per_tok=int(c.get("num_experts_per_tok", 8)),
+            moe_routed_scaling_factor=float(c.get("moe_routed_scaling_factor", math.sqrt(8.0))),
+            moe_expert_output_rms_norm=bool(c.get("moe_expert_output_rms_norm", True)),
+            num_attention_heads=int(c.get("num_attention_heads", 64)),
+            num_key_value_heads=int(c.get("num_key_value_heads", 8)),
+            head_dim=int(c.get("head_dim", 128)),
+            global_attention_every_n_layers=int(c.get("global_attention_every_n_layers", 4)),
+            local_attention_window=int(c.get("local_attention_window", 512)),
+            global_attention_scale=c.get("global_attention_scale"),
+            max_position_embeddings=int(c.get("max_position_embeddings", 1048576)),
+            rms_norm_eps=float(c.get("rms_norm_eps", 1e-12)),
+            rope_theta=float(c.get("rope_theta", 1000000.0)),
+            quant_method=str(qcfg.get("quant_method", "mxfp4")),
+        )
+        base_scale = ecfg.head_dim**-0.5
+        global_scale = base_scale * float(ecfg.global_attention_scale) if ecfg.global_attention_scale else None
+        specs = tuple(
+            AttnSpec(
+                num_heads=ecfg.num_attention_heads,
+                num_kv_heads=ecfg.num_key_value_heads,
+                head_dim=ecfg.head_dim,
+                v_head_dim=ecfg.head_dim,
+                rope_dim=ecfg.head_dim if ecfg.is_local_layer(i) else 0,
+                rope_theta=ecfg.rope_theta,
+                scale=None if ecfg.is_local_layer(i) else global_scale,
+            )
+            for i in range(ecfg.num_hidden_layers)
+        )
+        return cls(
+            architecture="ErgoForCausalLM",
+            vocab_size=ecfg.vocab_size,
+            hidden_size=ecfg.hidden_size,
+            intermediate_size=ecfg.first_dense_intermediate_size,
+            num_layers=ecfg.num_hidden_layers,
+            num_heads=ecfg.num_attention_heads,
+            num_kv_heads=ecfg.num_key_value_heads,
+            head_dim=ecfg.head_dim,
+            rms_norm_eps=ecfg.rms_norm_eps,
+            rope_theta=ecfg.rope_theta,
+            max_position_embeddings=ecfg.max_position_embeddings,
+            tie_word_embeddings=bool(c.get("tie_word_embeddings", False)),
+            eos_token_ids=eos_ids,
+            num_experts=ecfg.num_experts,
+            num_experts_per_tok=ecfg.num_experts_per_tok,
+            moe_intermediate_size=ecfg.moe_intermediate_size,
+            norm_topk_prob=True,
+            moe_layers=tuple(range(ecfg.num_dense_blocks, ecfg.num_hidden_layers)),
+            attn_layers=specs,
+            router_scoring="sigmoid",
+            router_bias=True,
+            routed_scaling_factor=ecfg.moe_routed_scaling_factor,
+            n_shared_experts=1,
+            ergo=ecfg,
+        )
 
     @staticmethod
     def _quant(c: dict) -> dict:
@@ -136,8 +215,9 @@ class ModelConfig:
         if not q:
             return {}
         if q.get("quant_method") != "fp8" or q.get("fmt", "e4m3") != "e4m3" or not q.get("weight_block_size"):
-            raise NotImplementedError(f"quantization {q.get('quant_method')}/{q.get('fmt')} is not supported "
-                                      "(block-scaled FP8 e4m3 only)")
+            raise NotImplementedError(
+                f"quantization {q.get('quant_method')}/{q.get('fmt')} is not supported (block-scaled FP8 e4m3 only)"
+            )
         bn, bk = q.get("weight_block_size")
         if bn is None or bn != bk:
             raise NotImplementedError("only square FP8 weight blocks are supported")
@@ -146,13 +226,18 @@ class ModelConfig:
         # The unquantized modules are named modules_to_not_convert (or ignored_layers), possibly under
         # model.language_model.; the loader reads them as model.layers....
         vl = "model.language_model."
-        ignored = [m if not m.startswith(vl) else "model." + m[len(vl):]
-                   for m in q.get("ignored_layers") or q.get("modules_to_not_convert") or ()]
+        ignored = [
+            m if not m.startswith(vl) else "model." + m[len(vl) :]
+            for m in q.get("ignored_layers") or q.get("modules_to_not_convert") or ()
+        ]
         return dict(quant_block=int(bk), quant_expert_block=int(bk), quant_blockwise=True, quant_ignored=tuple(ignored))
 
     def kv_bytes_per_token(self, dtype: torch.dtype) -> int:
         """KV bytes per token for a cache stored in `dtype`: each attention layer's latent K and its V
         (linear-attention layers hold none)."""
         specs = self.attn_layers or ()
-        return sum(s.num_kv_heads * (s.head_dim + s.v_head_dim) for s in specs
-                   if not isinstance(s, LinearSpec)) * torch.finfo(dtype).bits // 8
+        return (
+            sum(s.num_kv_heads * (s.head_dim + s.v_head_dim) for s in specs if not isinstance(s, LinearSpec))
+            * torch.finfo(dtype).bits
+            // 8
+        )
