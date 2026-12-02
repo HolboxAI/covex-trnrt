@@ -1,12 +1,23 @@
 **COVEX TrnRT** is a fork of [RunanywhereAI/trnrt](https://github.com/RunanywhereAI/trnrt) by [HolboxAI](https://github.com/HolboxAI) focused on pushing **GLM-5.3-Flash** up and right on the [InferenceX AgentX](benchmarks/README.md) Pareto curve on AWS Trainium2 (`trn2.48xlarge`). Only changes verified to beat the baseline curve (`≥ +3%` M tok/$ at matching concurrency, `≤ 2%` regression elsewhere, 5-shot GSM8K `≥ 97.0%`) merge into `main`; everything else stays on feature branches ([CONTRIBUTING-COVEX.md](CONTRIBUTING-COVEX.md)).
 
-## Amazon Ergo (`MXFP4`, `TP=64` on `trn2.48xlarge`, Branch `feat/ergo-mxfp4-trn2`)
+## Amazon Ergo on Trainium2 (experimental)
 
-Experimental `TP=64` (`LNC=2`) NKI kernels and reproducible Gate 2 component timings for **Amazon Ergo** (`Amazon-FMR/Ergo`: `1.1T` total / `55B` active, `H=8192`, `E=256`, `top-8`, `64` layers = `48` sliding-window `W=512` + `16` global NoPE) — full repro commands and metrics in [`docs/ERGO_GATE2.md`](docs/ERGO_GATE2.md) and [`docs/ergo_gate2_v1_results.json`](docs/ergo_gate2_v1_results.json):
+Branch `feat/ergo-mxfp4-trn2` holds a first port of [Amazon Ergo](https://huggingface.co/Amazon-FMR/Ergo) (1.1T MoE, 55B active, MXFP4 experts) to one `trn2.48xlarge`: one engine, tensor-parallel over 64 logical NeuronCores (16 chips, LNC 2). It is a kernel prototype. It does not serve requests yet, so it has no AgentX point.
 
-| Baseline | `B=1, 8K` Sync / Chained | `B=1, 128K` Sync / Chained | `B=16, 8K` Sync / Chained | Spills | `80 ms / 130 ms` Sync Gate |
-|---|---|---|---|---|---|
-| v1 (`ergo_moe_mxfp4` + `ergo_gqa`) | 257.21 ms / 128.74 ms | 293.62 ms / 165.03 ms | 1,932.72 ms / 1,819.24 ms | `0` SB / `0` PSUM / `0` DRAM | **FAIL** (serving paused) |
+The table projects a 64-layer decode step from one layer timed on the device on 2 Dec 2026 (Neuron SDK 2.32, random weights at Ergo's real shapes, median of 10 runs of 8 chained layers). Correctness was checked against a PyTorch reference in the NKI simulator, not against the released checkpoint. Commands and per-layer numbers are in [docs/ERGO_GATE2.md](docs/ERGO_GATE2.md).
+
+| Concurrency | Ergo build | Decode step, 64 layers (projected) | Decode tok/s per user (projected) | Target | Ergo AgentX (P90 tok/s/u, M tok/$) | GLM-5.3-Flash on trn2 (P90 tok/s/u, M tok/$) |
+|---|---|---|---|---|---|---|
+| c1 | v1 kernels | 128.7 ms at 8K context, 165.0 ms at 128K | 7.8 at 8K, 6.1 at 128K | ≤ 80 ms | not measured | 66.3, 2.08M |
+| c4 | v1 kernels | not timed | – | – | not measured | 51.3, 3.60M |
+| c8 | v1 kernels | not timed | – | – | not measured | 27.6, 5.43M |
+| c16 | v1 kernels | 1,819 ms at 8K context | 0.55 | ≤ 130 ms | not measured | 14.2, 6.21M |
+| c24 | v1 kernels | not timed | – | – | not measured | 11.5, 8.13M |
+| c32 | v1 kernels | not timed | – | – | not measured | 10.8, 8.86M |
+
+The c1 and c16 rows are a decode batch of 1 and 16 timed on one layer. They are a ceiling on interactivity at that concurrency, not an AgentX score: an AgentX point needs a server run for one hour per row.
+
+Both targets were missed, so serving work is paused. The MoE kernel unpacks an expert's 4-bit weights once per token, and its cost grows 14× from 1 user to 16. A rewrite that unpacks each expert once per step is in progress.
 
 ## GLM-5.3-Flash AgentX Baseline Curve
 

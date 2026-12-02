@@ -1,17 +1,46 @@
-# Amazon Ergo (`MXFP4`, `TP=64`) Gate 2 v1 on Trainium2
+# Amazon Ergo on Trainium2: first kernel timing (v1)
 
-Reproducible Gate 2 v1 baseline for **Amazon Ergo** (`Amazon-FMR/Ergo`: `1.1T` total / `55B` active, `H=8192`, `64` layers = `48` sliding-window `W=512` local + `16` global NoPE, `GQA 64Q / 8KV`, `d=128`, `E=256`, `top-8`, `I_moe=4096` -> `Is=64` per rank at `TP=64`) on one AWS `trn2.48xlarge` (`64` logical cores at `LNC=2`).
+This page records the first device timing of [Amazon Ergo](https://huggingface.co/Amazon-FMR/Ergo) kernels on one AWS `trn2.48xlarge`. It is a kernel prototype: it does not load the released weights or serve requests, so there is no AgentX point yet.
 
-## Files in the v1 Baseline
+| Item | Value |
+|---|---|
+| Model | Amazon Ergo, 1.1T parameters, 55B active per token, MXFP4 experts |
+| Layers | 64: 48 with a 512-token sliding window, 16 with full (global) attention |
+| MoE | 256 experts, top 8 per token, hidden size 8,192 |
+| Instance | `trn2.48xlarge`, 16 chips, one engine tensor-parallel over 64 logical NeuronCores (LNC 2) |
+| Software | Neuron SDK 2.32 |
+| Weights | Random, at Ergo's real shapes |
+| Correctness | NKI simulator against a PyTorch reference (15 tests); not checked against the released checkpoint |
+| Date | 2 Dec 2026 |
+
+## Result
+
+The decode step is projected from one timed layer: 48 × the local-attention layer plus 16 × the global-attention layer. A timed layer is the attention read from the cache, the MoE and three tensor-parallel reductions. The projection leaves out the first dense layer, cache writes, the output head and prefill.
+
+| Concurrency | Context | Decode step, 64 layers (projected) | Decode tok/s per user (projected) | Target | Result |
+|---|---|---|---|---|---|
+| c1 | 8K | 128.7 ms | 7.8 | ≤ 80 ms | Missed |
+| c1 | 128K | 165.0 ms | 6.1 | – | – |
+| c4 | – | not timed | – | – | – |
+| c8 | – | not timed | – | – | – |
+| c16 | 8K | 1,819 ms | 0.55 | ≤ 130 ms | Missed |
+| c24 | – | not timed | – | – | – |
+| c32 | – | not timed | – | – | – |
+
+The c1 and c16 rows are a decode batch of 1 and 16. They are a ceiling on interactivity at that concurrency, not an AgentX score.
+
+These figures run 8 layers back to back before waiting for the device, as a server would. Timed one layer per call, the steps are 257.2 ms, 293.6 ms and 1,932.7 ms. The targets were set against the one-layer-per-call figures, and both were missed either way.
+
+## Files in the v1 baseline
 
 - Model definition and `TP=64` sharding math: [`trnrt/models/ergo.py`](../trnrt/models/ergo.py)
 - NKI MXFP4 MoE v1 kernel and lossless U8 packer: [`trnrt/kernels/ergo_moe_mxfp4.py`](../trnrt/kernels/ergo_moe_mxfp4.py)
 - NKI GQA local/global prefill and KV-cache decode kernels: [`trnrt/kernels/ergo_gqa.py`](../trnrt/kernels/ergo_gqa.py)
 - Unit and `nki.simulate` parity tests (`15` tests): [`tests/test_ergo_mxfp4.py`](../tests/test_ergo_mxfp4.py)
-- Gate 1 / Gate 2 compile + `64`-rank device harness: [`tools/bench_ergo_gate1_trn2.py`](../tools/bench_ergo_gate1_trn2.py)
-- Machine-readable Gate 2 v1 compile and device summary: [`docs/ergo_gate2_v1_results.json`](ergo_gate2_v1_results.json)
+- Compile and 64-rank device timing harness: [`tools/bench_ergo_gate1_trn2.py`](../tools/bench_ergo_gate1_trn2.py)
+- Compile and device results as JSON: [`docs/ergo_gate2_v1_results.json`](ergo_gate2_v1_results.json)
 
-## Gate 2 v1 Reproduction Commands
+## How to reproduce
 
 Container image (`trn2.48xlarge`, `TP=64`, `LNC=2`):
 
@@ -28,7 +57,7 @@ pytest -v tests/test_ergo_mxfp4.py
 python tools/bench_ergo_gate1_trn2.py --mode cpu-check --config /opt/ergo-meta/config.json --hidden 512 --experts 16
 ```
 
-2. **Compile all 5 Gate 2 `.neff` graphs (`neuronx-cc`):**
+2. **Compile the five graphs:**
 
 ```bash
 python tools/bench_ergo_gate1_trn2.py --mode cpu-compile \
@@ -45,35 +74,37 @@ torchrun --nproc_per_node=64 --master_port=29500 \
   --world 64 --batches 1,16 --extra-cases 1:131072 --warmup 3 --iters 10 --chain 8
 ```
 
-## Measured Gate 2 v1 Results
+## Per-layer timings
 
-### Compile Summary (`0` Spills Across All 5 Graphs, `232.18 s` Parallel)
+One layer on the device, 64 ranks, median of 10 runs after 3 warm-up runs. Both physical cores of each logical core were in use (the kernel splits its work across the two-program grid).
 
-| Case | NEFF Bytes | `neuronx-cc` Wall (s) | `curbb_max` | `curbb_sum` | SB Spills | PSUM Score | DRAM Demotions |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `B=1, KV=512` | 802,760 | 55.07 | 9,267 | 18,671 | 0 | 0 | 0 |
-| `B=1, KV=8192` | 853,679 | 55.07 | 9,267 | 20,051 | 0 | 0 | 0 |
-| `B=1, KV=131072` | 1,593,643 | 55.07 | 23,561 | 42,131 | 0 | 0 | 0 |
-| `B=16, KV=512` | 11,881,402 | 120.61 | 148,167 | 298,502 | 0 | 0 | 0 |
-| `B=16, KV=8192` | 12,658,119 | 127.53 | 148,167 | 320,582 | 0 | 0 | 0 |
+| Users (decode batch) | Layer type | Cache length (tokens) | One layer per call, median | One layer per call, P90 | 8 layers back to back, per layer |
+|---|---|---|---|---|---|
+| 1 | Local | 512 | 3.97 ms | 4.09 ms | 1.98 ms |
+| 1 | Global | 8,192 | 4.16 ms | 4.26 ms | 2.12 ms |
+| 1 | Global | 131,072 | 6.44 ms | 6.52 ms | 4.39 ms |
+| 16 | Local | 512 | 29.93 ms | 30.05 ms | 28.14 ms |
+| 16 | Global | 8,192 | 31.01 ms | 31.16 ms | 29.29 ms |
 
-### Device Latency (`trn2.48xlarge`, `TP=64`, `LNC=2`)
+What the numbers show:
 
-Both physical NeuronCores per logical core (`LNC=2`) were already active via `platform.nki_grid()` and `range(pid, n_pairs, npg)` (`curbb_sum >= 2 * curbb_max`).
+- **Cost grows 14× from 1 user to 16.** No work is shared across users in the v1 MoE kernel.
+- **A 16× longer cache adds 2.3 ms per global layer,** or 36 ms per step. Attention over long context is not the bottleneck.
 
-| Case | Single-Sync Median (`us/layer`) | Single-Sync P90 (`us/layer`) | Chained (`chain=8`, `us/layer`) |
-|---|---:|---:|---:|
-| `B=1, KV=512` | 3,971.0 | 4,085.7 | 1,976.0 |
-| `B=1, KV=8192` | 4,162.5 | 4,258.5 | 2,118.3 |
-| `B=1, KV=131072` | 6,438.2 | 6,523.1 | 4,386.6 |
-| `B=16, KV=512` | 29,928.3 | 30,052.3 | 28,138.4 |
-| `B=16, KV=8192` | 31,010.3 | 31,160.5 | 29,287.1 |
+## Compile
 
-### 64-Layer Component Projection (`48 * local + 16 * global`, Lower Bound)
+All five graphs compiled on the first attempt with no spills (232 s in parallel).
 
-| Metric | `B=1, 8K` | `B=1, 128K` | `B=16, 8K` | Pass Budget (`sync <= 80 ms / 130 ms`) |
-|---|---:|---:|---:|---|
-| Single-Call Sync | 257.21 ms | 293.62 ms | 1,932.72 ms | **FAIL** |
-| Dependent Chained (`chain=8`) | 128.74 ms | 165.03 ms | 1,819.24 ms | Reference only (fails sync gate) |
+| Users (decode batch) | Cache length (tokens) | Compile time | Compiled size | Instructions per core |
+|---|---|---|---|---|
+| 1 | 512 | 55 s | 0.8 MB | 9,267 |
+| 1 | 8,192 | 55 s | 0.9 MB | 9,267 |
+| 1 | 131,072 | 55 s | 1.6 MB | 23,561 |
+| 16 | 512 | 121 s | 11.9 MB | 148,167 |
+| 16 | 8,192 | 128 s | 12.7 MB | 148,167 |
 
-The v1 MoE kernel unpacks E2M1 nibbles (`nc_n_gather`), looks up E8M0 scales (`nc_n_gather`), and runs scale-broadcast matmuls inside `for c in range(64)` per `(token, expert)` pair (`192` extra scale matmuls/pair plus scalar-row `down_proj` passes), causing the component budget failure.
+## Why v1 is slow
+
+The v1 MoE kernel handles one (token, expert) pair at a time. For each pair it reloads that expert's packed 4-bit weights, unpacks them in 64 small tiles with table lookups, and runs 192 extra matmuls only to broadcast the block scales. The next version unpacks each selected expert once per step in wide tiles and runs all of its tokens together.
+
+Exact values for every case are in [ergo_gate2_v1_results.json](ergo_gate2_v1_results.json).
