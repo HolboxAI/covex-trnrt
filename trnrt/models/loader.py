@@ -164,18 +164,17 @@ def load_model(
                 dist.all_reduce(out, group=tp_group)
                 return out
 
-        return (
-            ErgoTPModel.from_checkpoint(
-                path,
-                ecfg,
-                tp_size=tp_size,
-                ranks=[tp_rank] if tp_group is not None else None,
-                moe_mode="v1" if moe_kernel == "v1" else "v2",
-                all_reduce_fn=reduce_fn,
-            )
-            .to(device)
-            .eval()
+        model = ErgoTPModel.from_checkpoint(
+            path,
+            ecfg,
+            tp_size=tp_size,
+            ranks=[tp_rank] if tp_group is not None else None,
+            moe_mode="v1" if moe_kernel == "v1" else "v2",
+            vocab_parallel=vocab_parallel or tp_size > 1,
+            all_reduce_fn=reduce_fn,
         )
+        model.assert_hbm_budget(18.5)
+        return model.to(device).eval()
     # Build on the meta device and materialise piece by piece: a module is allocated on the
     # host, filled from the checkpoint and moved to `device` before the next one is
     # allocated, so host memory peaks at one layer per rank instead of the whole shard.

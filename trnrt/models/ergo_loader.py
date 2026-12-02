@@ -166,6 +166,7 @@ def _load_moe_shard(
     tp: int,
     *,
     pack_v2: bool,
+    drop_raw_mxfp4: bool = False,
 ) -> dict[str, torch.Tensor]:
     p = prefix + "feed_forward."
     gk = ck.get(p + "gate_kernel").contiguous()
@@ -205,6 +206,9 @@ def _load_moe_shard(
         packed = pack_rank_mxfp4_weights_v2(out, return_stats=True)
         out["blob_u8"] = packed["blob_u8"]
         out["exact_tiles"] = packed["exact_tiles"]
+        if drop_raw_mxfp4:
+            for k in ("up_proj", "up_proj_scale", "down_proj", "down_proj_scale"):
+                out.pop(k, None)
     return out
 
 
@@ -216,6 +220,7 @@ def load_layer_shard(
     tp: int = 64,
     *,
     pack_v2: bool = False,
+    drop_raw_mxfp4: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Load one decoder layer's per-rank shard via lazy mmap slices."""
     _validate_tp(cfg, tp, rank)
@@ -230,7 +235,7 @@ def load_layer_shard(
     }
     out.update(_load_attention_shard(ck, prefix, cfg, rank, tp))
     if cfg.is_moe_layer(layer_idx):
-        out.update(_load_moe_shard(ck, prefix, cfg, rank, tp, pack_v2=pack_v2))
+        out.update(_load_moe_shard(ck, prefix, cfg, rank, tp, pack_v2=pack_v2, drop_raw_mxfp4=drop_raw_mxfp4))
     else:
         i_r = cfg.first_dense_intermediate_size // tp
         r0, r1 = rank * i_r, (rank + 1) * i_r
@@ -306,3 +311,32 @@ def project_ergo_hbm_gib(
         "kv_total_gib": round(kv_gib, 3),
         "headroom_gib": round(24.0 - weights_gib - kv_gib, 3),
     }
+
+
+def compute_rank_weight_bytes(top_level: dict[str, object], layer_shards: list[dict[str, torch.Tensor]]) -> int:
+    """Sum exact per-rank model weight bytes across top-level and layer shards."""
+    total = 0
+    for k, v in top_level.items():
+        if isinstance(v, torch.Tensor) and k != "exact_tiles":
+            total += v.numel() * v.element_size()
+    for sh in layer_shards:
+        for k, v in sh.items():
+            if isinstance(v, torch.Tensor) and k != "exact_tiles":
+                total += v.numel() * v.element_size()
+    return total
+
+
+def assert_rank_weight_budget(
+    top_level: dict[str, object],
+    layer_shards: list[dict[str, torch.Tensor]],
+    *,
+    max_gib: float = 18.5,
+) -> float:
+    """Raise MemoryError if per-rank weight bytes meet or exceed max_gib (guards 24 GiB HBM headroom)."""
+    weight_gib = compute_rank_weight_bytes(top_level, layer_shards) / (1024**3)
+    if weight_gib >= max_gib:
+        raise MemoryError(
+            f"Per-rank Ergo weight footprint {weight_gib:.3f} GiB >= {max_gib:.3f} GiB budget "
+            "(ensure vocab_parallel=True and drop_raw_mxfp4=True)"
+        )
+    return weight_gib

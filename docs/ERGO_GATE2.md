@@ -168,3 +168,25 @@ Verified directly on published weights (`model-00001`, `model-00002`, and `model
 | `prefill_attn_local` (`W=512`) | `T=2048` | 200,469 | 3.23 | 817 | 1,592 | 0 / 0 / 0 |
 | `prefill_attn_global` (NoPE) | `T=2048` | 240,346 | 2.87 | 1,576 | 2,984 | 0 / 0 / 0 |
 | `prefill_ffn_chunk` (`v2`) | `chunk=16` (`T=2048`) | 445,347 | 6.00 | 6,608 | 13,610 | 0 / 0 / 0 |
+
+### 3. `vocab_parallel=True` HBM Budget & 64-Rank Neuron Runner (`10` `.neff` Graphs)
+
+- **HBM budget fix (`< 18.5 GiB/core` enforced before device copy):** `ErgoTPModel.from_checkpoint` (`trnrt/models/ergo_engine.py`) and `load_model` (`trnrt/models/loader.py`) now default `vocab_parallel=True` (`tp > 1`) and `drop_raw_mxfp4=True` (`moe_mode="v2"`), enforcing `assert_rank_weight_budget(..., max_gib=18.5)` (`trnrt/models/ergo_loader.py`). Replicating unsharded `tok_embeddings` (`8.0 GiB`) and `output` (`4.0 GiB`) across all 64 ranks would have pushed per-core weights to `29.76 GiB > 24.0 GiB` HBM; sharding vocab `1/64` (`4,096` rows/core) keeps per-core weights at `17.945 GiB`.
+- **Stateless 64-rank runner (`trnrt/models/ergo_neuron.py`, `tools/run_ergo_trn2.py`):** Defines 9 stateless compiled shells (`10` `.neff` graphs with local/global attention specialization) matching full 4-layer CPU eager parity (`tests/test_ergo_engine.py`), reporting separate `prefill_ms` and `decode_ms` / `decode_ms_per_tok` / `decode_tok_s` alongside wall time:
+  - Fixed two `F64` HLO literal promotions under `--auto-cast=none` (`torch.full_like` bounds in `_variance_residual` and `int64` column comparison in `ErgoNeuronFinalHead`) and bounded `--compile-workers` by available host RAM (`MemAvailable // 16 GiB`, capped at `10`).
+  - All `10/10` graphs compiled on Neuron SDK 2.32 (`31.326 s` wall time, [`docs/ergo_runner_compile.json`](ergo_runner_compile.json)) with **`0` PSUM score** and **`0` DRAM demotions** across all 10 graphs and **`0 / 0 / 0` spills** across all 7 decode, MoE-FFN, embed, and final-head graphs (`dense_prefill`: `305` SB spills and `moe_prefill_attn_*`: `43` SB spills from the outer `[2048, 8192]` F32 RMSNorm/residual wrapper around the zero-spill NKI attention kernels).
+
+| Graph Kind | Key | NEFF Bytes | Wall (s) | `hlo_insts` | SB / PSUM / DRAM Spills |
+|---|---|---:|---:|---:|---|
+| `embed_prefill` | `42022996` | 71,360 | 1.87 | 30 | 0 / 0 / 0 |
+| `embed_decode` | `47b1cfa1` | 54,577 | 1.73 | 27 | 0 / 0 / 0 |
+| `final_head_greedy` | `3e8fc167` | 178,261 | 2.74 | 86 | 0 / 0 / 0 |
+| `dense_prefill` | `96b84e12` | 815,619 | 7.89 | 234 | 305 / 0 / 0 |
+| `moe_prefill_attn_local` | `d5137838` | 544,382 | 5.62 | 162 | 43 / 0 / 0 |
+| `moe_prefill_attn_global` | `cfd48533` | 580,823 | 5.41 | 132 | 43 / 0 / 0 |
+| `moe_prefill_ffn_chunk` | `44c5d195` | 762,040 | 9.42 | 168 | 0 / 0 / 0 |
+| `dense_decode` | `79ad04f7` | 232,662 | 3.53 | 263 | 0 / 0 / 0 |
+| `moe_decode_local` | `d1855687` | 247,315 | 4.38 | 342 | 0 / 0 / 0 |
+| `moe_decode_global` | `084610fc` | 260,296 | 4.21 | 310 | 0 / 0 / 0 |
+
+- **Next stage (`trn2.48xlarge`):** The full 65-shard checkpoint mirror is verified complete and ready for the first 64-rank Trainium2 `T=2048` prefill + 16-greedy-token parity run (`tools/run_ergo_trn2.py --mode generate`).

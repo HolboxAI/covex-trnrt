@@ -18,7 +18,13 @@ from .ergo import (
     dequant_mxfp4,
     route_ergo_topk,
 )
-from .ergo_loader import ErgoCheckpoint, load_layer_shard, load_top_level_shard
+from .ergo_loader import (
+    ErgoCheckpoint,
+    assert_rank_weight_budget,
+    compute_rank_weight_bytes,
+    load_layer_shard,
+    load_top_level_shard,
+)
 
 
 def _ergo_residual_apply(branch: torch.Tensor, residual: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -187,12 +193,14 @@ class ErgoTPModel(nn.Module):
     def __init__(
         self,
         cfg: ErgoConfig,
-        top_level: dict[str, torch.Tensor],
+        top_level: dict[str, object],
         layer_shards_by_rank: list[list[dict[str, torch.Tensor]]],
         *,
         tp_size: int | None = None,
         tp_rank: int = 0,
         moe_mode: str = "v2",
+        vocab_parallel: bool | None = None,
+        top_levels_by_rank: list[dict[str, object]] | None = None,
         all_reduce_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> None:
         super().__init__()
@@ -206,11 +214,18 @@ class ErgoTPModel(nn.Module):
         self.layer_shards_by_rank = layer_shards_by_rank
         self.rotary = ErgoRotaryTable(cfg.head_dim, cfg.max_position_embeddings, cfg.rope_theta)
 
+        top_list = top_levels_by_rank if top_levels_by_rank is not None else [top_level]
+        self.top_levels_by_rank = top_list
+        if vocab_parallel is None:
+            vocab_parallel = len(top_list) > 1 or int(top_level.get("vocab_end", cfg.vocab_size)) < cfg.vocab_size
+        self.vocab_parallel = bool(vocab_parallel) and self.tp_size > 1
+        self.vocab_rows = -(-cfg.vocab_size // self.tp_size) if self.vocab_parallel else cfg.vocab_size
+        self.vocab_start = int(top_level.get("vocab_start", 0))
+        self.vocab_end = int(top_level.get("vocab_end", cfg.vocab_size))
+
         self.tok_embeddings = nn.Parameter(top_level["tok_embeddings"].float(), requires_grad=False)
         self.norm_w = nn.Parameter(top_level["norm"].float(), requires_grad=False)
         self.output_w = nn.Parameter(top_level["output"].to(torch.bfloat16), requires_grad=False)
-        self.vocab_start = int(top_level.get("vocab_start", 0))
-        self.vocab_end = int(top_level.get("vocab_end", cfg.vocab_size))
 
         self.q_heads_per_rank = cfg.num_attention_heads // self.tp_size
         self.kv_heads_per_rank = (
@@ -226,25 +241,48 @@ class ErgoTPModel(nn.Module):
         tp_size: int = 64,
         ranks: list[int] | None = None,
         moe_mode: str = "v2",
+        vocab_parallel: bool | None = None,
         all_reduce_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> ErgoTPModel:
         ck = ErgoCheckpoint(path_or_ck) if isinstance(path_or_ck, str) else path_or_ck
         rank_list = list(range(tp_size)) if ranks is None else list(ranks)
-        top = load_top_level_shard(ck, cfg, rank=rank_list[0], tp=tp_size, vocab_parallel=False)
+        vp = (tp_size > 1) if vocab_parallel is None else bool(vocab_parallel)
+        top_by_rank = [load_top_level_shard(ck, cfg, rank=r, tp=tp_size, vocab_parallel=vp) for r in rank_list]
         pack_v2 = moe_mode == "v2"
         shards_by_rank = [
-            [load_layer_shard(ck, cfg, i, rank=r, tp=tp_size, pack_v2=pack_v2) for i in range(cfg.num_hidden_layers)]
+            [
+                load_layer_shard(ck, cfg, i, rank=r, tp=tp_size, pack_v2=pack_v2, drop_raw_mxfp4=pack_v2)
+                for i in range(cfg.num_hidden_layers)
+            ]
             for r in rank_list
         ]
         return cls(
             cfg,
-            top,
+            top_by_rank[0],
             shards_by_rank,
             tp_size=tp_size,
             tp_rank=rank_list[0],
             moe_mode=moe_mode,
+            vocab_parallel=vp,
+            top_levels_by_rank=top_by_rank,
             all_reduce_fn=all_reduce_fn,
         )
+
+    def per_rank_weight_bytes(self, rank_slot: int = 0) -> int:
+        """Exact byte size of one rank's resident model weights."""
+        return compute_rank_weight_bytes(self.top_levels_by_rank[rank_slot], self.layer_shards_by_rank[rank_slot])
+
+    def assert_hbm_budget(self, max_gib: float = 18.5) -> float:
+        """Verify each loaded rank shard stays below max_gib before Trn2 device allocation."""
+        max_seen = 0.0
+        for slot in range(len(self.layer_shards_by_rank)):
+            gib = assert_rank_weight_budget(
+                self.top_levels_by_rank[slot],
+                self.layer_shards_by_rank[slot],
+                max_gib=max_gib,
+            )
+            max_seen = max(max_seen, gib)
+        return max_seen
 
     def make_kv_cache(
         self,
@@ -482,6 +520,82 @@ class ErgoTPModel(nn.Module):
         post_ffn = F.rms_norm(ffn_out.float(), (h_dim,), sh0["post_ffn_norm"].float(), self.cfg.rms_norm_eps)
         return _ergo_residual_apply(post_ffn, h_mid, sh0["post_ffn_residual_scale"])
 
+    def _embed(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if not self.vocab_parallel:
+            return F.embedding(input_ids, self.tok_embeddings)
+        if self.all_reduce_fn is not None:
+            local = input_ids - self.vocab_start
+            mine = (local >= 0) & (local < self.vocab_rows)
+            e = F.embedding(local.clamp(0, self.vocab_rows - 1), self.tok_embeddings)
+            return self.all_reduce_fn(torch.where(mine.unsqueeze(-1), e, torch.zeros_like(e)))
+        acc = torch.zeros(*input_ids.shape, self.cfg.hidden_size, device=input_ids.device, dtype=torch.float32)
+        for top in self.top_levels_by_rank:
+            start = int(top["vocab_start"])
+            local = input_ids - start
+            mine = (local >= 0) & (local < self.vocab_rows)
+            w_emb = top["tok_embeddings"].to(device=input_ids.device, dtype=torch.float32)
+            e = F.embedding(local.clamp(0, self.vocab_rows - 1), w_emb)
+            acc += torch.where(mine.unsqueeze(-1), e, torch.zeros_like(e))
+        return acc
+
+    def _head(self, final_h: torch.Tensor) -> torch.Tensor:
+        h_bf = final_h.to(torch.bfloat16)
+        if not self.vocab_parallel:
+            return F.linear(h_bf, self.output_w).float()
+        bsz, seq, _ = h_bf.shape
+        if self.all_reduce_fn is not None:
+            local = F.linear(h_bf, self.output_w).reshape(bsz * seq, self.vocab_rows)
+            mine = (torch.arange(self.tp_size, device=h_bf.device) * self.vocab_rows == self.vocab_start).to(
+                local.dtype
+            )
+            full = (local.unsqueeze(1) * mine.view(1, -1, 1)).reshape(bsz * seq, self.tp_size * self.vocab_rows)
+            gathered = self.all_reduce_fn(full)
+            return gathered[:, : self.cfg.vocab_size].reshape(bsz, seq, self.cfg.vocab_size).float()
+        parts = [
+            F.linear(h_bf, top["output"].to(device=h_bf.device, dtype=torch.bfloat16)).float()
+            for top in self.top_levels_by_rank
+        ]
+        return torch.cat(parts, dim=-1)[:, :, : self.cfg.vocab_size]
+
+    def _greedy_step(self, final_last_h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Select next greedy token ID [B, 1] without gathering full vocab logits when vocab_parallel."""
+        h_bf = final_last_h.to(torch.bfloat16)
+        bsz = h_bf.shape[0]
+        if not self.vocab_parallel:
+            logits = F.linear(h_bf, self.output_w).float()
+            vals, idx = logits.max(dim=-1, keepdim=True)
+            return idx, vals
+        if self.all_reduce_fn is not None:
+            local = F.linear(h_bf, self.output_w).float()
+            cols = torch.arange(self.vocab_rows, device=h_bf.device, dtype=torch.float32).view(1, -1) + float(
+                self.vocab_start
+            )
+            local = torch.where(cols < float(self.cfg.vocab_size), local, torch.full_like(local, -1e30))
+            l_val, l_idx = local.max(dim=-1, keepdim=True)
+            pair = torch.cat((l_val, l_idx.float() + float(self.vocab_start)), dim=1)
+            mine = (torch.arange(self.tp_size, device=h_bf.device) * self.vocab_rows == self.vocab_start).to(
+                torch.float32
+            )
+            full = self.all_reduce_fn((pair.unsqueeze(1) * mine.view(1, -1, 1)).reshape(bsz, self.tp_size * 2))
+            both = full.view(bsz, self.tp_size, 2)
+            win_val, best_rank = both[:, :, 0].max(dim=-1, keepdim=True)
+            win_tok = both[:, :, 1].gather(1, best_rank).to(torch.long)
+            return win_tok, win_val
+        cand_vals: list[torch.Tensor] = []
+        cand_ids: list[torch.Tensor] = []
+        for top in self.top_levels_by_rank:
+            start = int(top["vocab_start"])
+            local = F.linear(h_bf, top["output"].to(device=h_bf.device, dtype=torch.bfloat16)).float()
+            cols = torch.arange(self.vocab_rows, device=h_bf.device) + start
+            local = torch.where(cols.view(1, -1) < self.cfg.vocab_size, local, torch.full_like(local, -1e30))
+            v_r, i_r = local.max(dim=-1, keepdim=True)
+            cand_vals.append(v_r)
+            cand_ids.append(i_r + start)
+        vals_t = torch.cat(cand_vals, dim=1)
+        ids_t = torch.cat(cand_ids, dim=1)
+        win_val, best_rank = vals_t.max(dim=-1, keepdim=True)
+        return ids_t.gather(1, best_rank), win_val
+
     def _run_sequence(
         self,
         input_ids: torch.Tensor,
@@ -489,8 +603,9 @@ class ErgoTPModel(nn.Module):
         start_pos: int,
         *,
         return_layer_outputs: bool = False,
+        return_hidden_only: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
-        x = F.embedding(input_ids, self.tok_embeddings)
+        x = self._embed(input_ids)
         positions = torch.arange(start_pos, start_pos + input_ids.shape[1], device=input_ids.device, dtype=torch.long)
         layer_outs: list[torch.Tensor] = []
         for layer_idx in range(self.cfg.num_hidden_layers):
@@ -500,7 +615,9 @@ class ErgoTPModel(nn.Module):
         if kv_cache is not None:
             kv_cache.seq_len = start_pos + input_ids.shape[1]
         final_h = F.rms_norm(x.float(), (self.cfg.hidden_size,), self.norm_w.float(), self.cfg.rms_norm_eps)
-        logits = F.linear(final_h.to(torch.bfloat16), self.output_w).float()
+        if return_hidden_only:
+            return final_h
+        logits = self._head(final_h)
         if return_layer_outputs:
             return logits, layer_outs
         return logits
@@ -541,24 +658,24 @@ class ErgoTPModel(nn.Module):
         max_new_tokens: int = 16,
         max_global_len: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Generate up to max_new_tokens greedily and return (tokens [B, N], last_step_logits [B, N, V])."""
+        """Generate up to max_new_tokens greedily and return (tokens [B, N], step_top_values [B, N, 1])."""
         bsz, seq_len = prompt_ids.shape
         total_cap = seq_len + max_new_tokens if max_global_len is None else int(max_global_len)
         kv = self.make_kv_cache(bsz, total_cap, device=prompt_ids.device)
-        logits = self.forward_prefill(prompt_ids, kv)
-        assert isinstance(logits, torch.Tensor)
-        step_logits = logits[:, -1, :]
+        final_h = self._run_sequence(prompt_ids, kv, 0, return_hidden_only=True)
+        assert isinstance(final_h, torch.Tensor)
+        step_h = final_h[:, -1, :]
         generated: list[torch.Tensor] = []
-        all_logits: list[torch.Tensor] = []
+        top_vals: list[torch.Tensor] = []
         for step in range(max_new_tokens):
-            next_tok = torch.argmax(step_logits, dim=-1, keepdim=True)
+            next_tok, top_v = self._greedy_step(step_h)
             generated.append(next_tok)
-            all_logits.append(step_logits)
+            top_vals.append(top_v)
             if step + 1 < max_new_tokens:
-                dec_logits = self.forward_decode(next_tok, kv)
-                assert isinstance(dec_logits, torch.Tensor)
-                step_logits = dec_logits[:, -1, :]
-        return torch.cat(generated, dim=1), torch.stack(all_logits, dim=1)
+                dec_h = self._run_sequence(next_tok, kv, kv.seq_len, return_hidden_only=True)
+                assert isinstance(dec_h, torch.Tensor)
+                step_h = dec_h[:, -1, :]
+        return torch.cat(generated, dim=1), torch.stack(top_vals, dim=1)
 
 
 def compare_layers_against_ref(

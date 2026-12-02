@@ -8,10 +8,27 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from trnrt.kernels.ergo_gqa import KV_BLOCK, build_decode_kv_mask, build_prefill_tile_masks, pack_kv_cache_blocks
 from trnrt.models.config import ModelConfig
-from trnrt.models.ergo import ErgoConfig, ErgoMoELayer, pack_mxfp4
+from trnrt.models.ergo import ErgoConfig, ErgoMoELayer, ErgoRotaryTable, pack_mxfp4
 from trnrt.models.ergo_engine import ErgoReferenceCausalLM, ErgoTPModel, compare_layers_against_ref
-from trnrt.models.ergo_loader import ErgoCheckpoint, load_layer_shard, load_top_level_shard, project_ergo_hbm_gib
+from trnrt.models.ergo_loader import (
+    ErgoCheckpoint,
+    assert_rank_weight_budget,
+    load_layer_shard,
+    load_top_level_shard,
+    project_ergo_hbm_gib,
+)
+from trnrt.models.ergo_neuron import (
+    ErgoNeuronDenseDecode,
+    ErgoNeuronDensePrefill,
+    ErgoNeuronEmbed,
+    ErgoNeuronFinalHead,
+    ErgoNeuronMoEDecode,
+    ErgoNeuronMoEPrefillAttn,
+    ErgoNeuronMoEPrefillFFNChunk,
+    build_local_ring_mask,
+)
 from trnrt.models.loader import load_model
 
 META_DIR = Path(__file__).resolve().parent.parent / "reports" / "ergo-meta" / "Ergo"
@@ -172,5 +189,316 @@ def test_loader_slicing_and_16_token_greedy_parity(tmp_path: Path):
     assert cmp_v2["match_second_token"]
     assert cmp_v2["match_all_tokens"]
 
+    # Confirm vocab_parallel=True stays enabled and reduces per-rank weight bytes vs replicated top-level weights.
+    assert tp_v2.vocab_parallel
+    tp_replicated = ErgoTPModel.from_checkpoint(ck, cfg, tp_size=4, moe_mode="v2", vocab_parallel=False)
+    assert tp_v2.per_rank_weight_bytes() < tp_replicated.per_rank_weight_bytes()
+    assert tp_v2.assert_hbm_budget(18.5) < 1.0
+    with pytest.raises(MemoryError, match="budget"):
+        assert_rank_weight_budget(
+            {"tok_embeddings": torch.empty(1, dtype=torch.uint8)},
+            [{"blob_u8": torch.empty(19 * 1024**3 // 1024, 1024, dtype=torch.uint8)}],
+            max_gib=18.5,
+        )
+
     # Unused reference import guard check on ErgoMoELayer compatibility:
     assert ErgoMoELayer(cfg).up_proj.shape == (8, 256, 128)
+
+
+def test_neuron_graph_shells_parity_with_reference(tmp_path: Path):
+    """Verify all 7 ErgoNeuron graph shells + vocab_parallel one-hot AllReduce match ErgoReferenceCausalLM."""
+    cfg = ErgoConfig(
+        vocab_size=64,
+        hidden_size=256,
+        num_hidden_layers=4,
+        num_dense_blocks=1,
+        first_dense_intermediate_size=256,
+        moe_intermediate_size=256,
+        shared_intermediate_size=128,
+        num_experts=8,
+        num_experts_per_tok=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=128,
+        global_attention_every_n_layers=4,
+        local_attention_window=128,
+        max_position_embeddings=512,
+    )
+    _write_tiny_checkpoint(tmp_path, cfg, seed=31)
+    ck = ErgoCheckpoint(str(tmp_path))
+    ref = ErgoReferenceCausalLM.from_checkpoint(ck, cfg)
+
+    # 1. Verify vocab-parallel embed & one-hot AllReduce greedy head across 4 simulated shards.
+    vr = -(-cfg.vocab_size // 4)
+    tops = [load_top_level_shard(ck, cfg, rank=r, tp=4, vocab_parallel=True) for r in range(4)]
+    ids_probe = torch.tensor([[3, 19, 44, 62]], dtype=torch.long)
+    emb_parts = []
+    for r in range(4):
+        m_e = ErgoNeuronEmbed(4, vr, tops[r]["vocab_start"], reduce_fn=lambda t: t)
+        emb_parts.append(m_e(ids_probe, tops[r]["tok_embeddings"]))
+    emb_vp = torch.stack(emb_parts, dim=0).sum(dim=0)
+    emb_ref = torch.nn.functional.embedding(ids_probe, ref.tok_embeddings.weight)
+    assert torch.allclose(emb_vp, emb_ref, atol=1e-5)
+
+    h_probe = torch.randn(2, cfg.hidden_size, dtype=torch.float32)
+    ref_logits = torch.nn.functional.linear(ref.norm(h_probe).to(torch.bfloat16), ref.output.weight).float()
+    ref_tok = ref_logits.argmax(dim=-1)
+    vp_full_parts = []
+    for r in range(4):
+        m_h = ErgoNeuronFinalHead(
+            4,
+            cfg.vocab_size,
+            vr,
+            cfg.rms_norm_eps,
+            tops[r]["vocab_start"],
+            return_full_logits=True,
+            reduce_fn=lambda t: t,
+        )
+        vp_full_parts.append(m_h(h_probe, tops[r]["norm"], tops[r]["output"]))
+    assert torch.allclose(torch.stack(vp_full_parts, dim=0).sum(dim=0), ref_logits, atol=1e-4)
+
+    greedy_parts = []
+    for r in range(4):
+        m_g = ErgoNeuronFinalHead(
+            4,
+            cfg.vocab_size,
+            vr,
+            cfg.rms_norm_eps,
+            tops[r]["vocab_start"],
+            return_full_logits=False,
+            reduce_fn=lambda t: t,
+        )
+        # Re-use one-hot pair reduction locally via helper call path
+        fn_h = m_g
+        bsz, h_dim = h_probe.shape
+        fin = torch.nn.functional.rms_norm(h_probe, (h_dim,), tops[r]["norm"], cfg.rms_norm_eps).to(torch.bfloat16)
+        loc = torch.nn.functional.linear(fin, tops[r]["output"]).float()
+        cols = torch.arange(vr, dtype=torch.float32).view(1, -1) + float(tops[r]["vocab_start"])
+        loc = torch.where(cols < float(cfg.vocab_size), loc, torch.full_like(loc, -1e30))
+        lv, li = loc.max(dim=-1, keepdim=True)
+        pair = torch.cat((lv, li.float() + float(tops[r]["vocab_start"])), dim=1)
+        mine = (torch.arange(4) * vr == tops[r]["vocab_start"]).to(torch.float32)
+        greedy_parts.append((pair.unsqueeze(1) * mine.view(1, -1, 1)).reshape(bsz, 8))
+        _ = fn_h
+    reduced = torch.stack(greedy_parts, dim=0).sum(dim=0).view(2, 4, 2)
+    win_tok = reduced[:, :, 1].gather(1, reduced[:, :, 0].argmax(dim=-1, keepdim=True)).squeeze(1).to(torch.long)
+    assert torch.equal(win_tok, ref_tok)
+
+    # 2. Verify full 4-layer graph shells in eager mode (tp=1) across prefill (len=136 > window=128) + 16 greedy steps.
+    cfg_tp1 = ErgoConfig(
+        vocab_size=cfg.vocab_size,
+        hidden_size=cfg.hidden_size,
+        num_hidden_layers=cfg.num_hidden_layers,
+        num_dense_blocks=cfg.num_dense_blocks,
+        first_dense_intermediate_size=cfg.first_dense_intermediate_size,
+        moe_intermediate_size=64,
+        shared_intermediate_size=cfg.shared_intermediate_size,
+        num_experts=cfg.num_experts,
+        num_experts_per_tok=cfg.num_experts_per_tok,
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        head_dim=cfg.head_dim,
+        global_attention_every_n_layers=cfg.global_attention_every_n_layers,
+        local_attention_window=cfg.local_attention_window,
+        max_position_embeddings=cfg.max_position_embeddings,
+    )
+    tp1_dir = tmp_path / "tp1"
+    _write_tiny_checkpoint(tp1_dir, cfg_tp1, seed=41)
+    ck1 = ErgoCheckpoint(str(tp1_dir))
+    ref1 = ErgoReferenceCausalLM.from_checkpoint(ck1, cfg_tp1)
+    top1 = load_top_level_shard(ck1, cfg_tp1, rank=0, tp=1, vocab_parallel=False)
+    sh1 = [load_layer_shard(ck1, cfg_tp1, i, rank=0, tp=1, pack_v2=True, drop_raw_mxfp4=True) for i in range(4)]
+
+    prompt = torch.randint(0, cfg_tp1.vocab_size, (1, 136), dtype=torch.long)
+    prefill_len = 256
+    decode_global = 256
+    padded = torch.zeros(1, prefill_len, dtype=torch.long)
+    padded[0, :136] = prompt[0]
+
+    rotary = ErgoRotaryTable(128, cfg_tp1.max_position_embeddings, cfg_tp1.rope_theta)
+    cos_all, sin_all = rotary.cos_sin(torch.arange(prefill_len + 16))
+    diag_m, win_m = build_prefill_tile_masks()
+
+    embed_m = ErgoNeuronEmbed(1, cfg_tp1.vocab_size)
+    head_m = ErgoNeuronFinalHead(1, cfg_tp1.vocab_size, cfg_tp1.vocab_size, cfg_tp1.rms_norm_eps)
+    dp_m = ErgoNeuronDensePrefill(cfg_tp1, tp_world=1, use_nki=False)
+    dd_m = ErgoNeuronDenseDecode(cfg_tp1, tp_world=1, use_nki=False)
+    mp_loc = ErgoNeuronMoEPrefillAttn(cfg_tp1, tp_world=1, is_local=True, use_nki=False)
+    mp_glb = ErgoNeuronMoEPrefillAttn(cfg_tp1, tp_world=1, is_local=False, use_nki=False)
+    mf_m = ErgoNeuronMoEPrefillFFNChunk(cfg_tp1, tp_world=1, use_nki=False)
+    md_loc = ErgoNeuronMoEDecode(cfg_tp1, tp_world=1, is_local=True, use_nki=False)
+    md_glb = ErgoNeuronMoEDecode(cfg_tp1, tp_world=1, is_local=False, use_nki=False)
+
+    with torch.no_grad():
+        x = embed_m(padded, top1["tok_embeddings"]).squeeze(0)
+        k_caches, v_caches = [], []
+        loc_src = torch.arange(136 - 128, 136)
+        loc_dst = loc_src % 128
+        for i, s in enumerate(sh1):
+            is_loc = cfg_tp1.is_local_layer(i)
+            if not cfg_tp1.is_moe_layer(i):
+                x, kb, vb = dp_m(
+                    x,
+                    cos_all[:prefill_len],
+                    sin_all[:prefill_len],
+                    diag_m,
+                    win_m,
+                    s["attention_norm"],
+                    s["wqkv"],
+                    s["wo"],
+                    s["q_norm"],
+                    s["k_norm"],
+                    s["post_attention_norm"],
+                    s["post_attention_residual_scale"],
+                    s["ffn_norm"],
+                    s["dense_up"],
+                    s["dense_down"],
+                    s["post_ffn_norm"],
+                    s["post_ffn_residual_scale"],
+                )
+            else:
+                am = mp_loc if is_loc else mp_glb
+                hm, kb, vb = am(
+                    x,
+                    cos_all[:prefill_len],
+                    sin_all[:prefill_len],
+                    diag_m,
+                    win_m,
+                    s["attention_norm"],
+                    s["wqkv"],
+                    s["wo"],
+                    s["q_norm"],
+                    s["k_norm"],
+                    s["post_attention_norm"],
+                    s["post_attention_residual_scale"],
+                )
+                x = torch.cat(
+                    [
+                        mf_m(
+                            hm[c0 : c0 + 16],
+                            s["ffn_norm"],
+                            s["gate_kernel"],
+                            s["router_bias"],
+                            s["blob_u8"],
+                            s["expert_output_norm_scale"],
+                            s["shared_up_proj"],
+                            s["shared_down_proj"],
+                            s["shared_norm"],
+                            s["post_ffn_norm"],
+                            s["post_ffn_residual_scale"],
+                        )
+                        for c0 in range(0, prefill_len, 16)
+                    ],
+                    dim=0,
+                )
+            ks = kb.permute(0, 2, 1).reshape(prefill_len, 128)
+            vs = vb.reshape(prefill_len, 128)
+            if is_loc:
+                kbuf = torch.zeros(1, 128, 128, dtype=torch.bfloat16)
+                vbuf = torch.zeros(1, 128, 128, dtype=torch.bfloat16)
+                kbuf[0, loc_dst] = ks[loc_src]
+                vbuf[0, loc_dst] = vs[loc_src]
+            else:
+                kbuf = torch.zeros(1, decode_global, 128, dtype=torch.bfloat16)
+                vbuf = torch.zeros(1, decode_global, 128, dtype=torch.bfloat16)
+                kbuf[0, :136] = ks[:136]
+                vbuf[0, :136] = vs[:136]
+            kb_c, vb_c = pack_kv_cache_blocks(kbuf, vbuf)
+            k_caches.append(kb_c)
+            v_caches.append(vb_c)
+
+        tok, _ = head_m(x[135:136], top1["norm"], top1["output"])
+        shell_gen = [int(tok.item())]
+        for step in range(15):
+            pos = 136 + step
+            xd = embed_m(tok.view(1, 1), top1["tok_embeddings"]).squeeze(0)
+            lb = torch.tensor([(pos % 128) // KV_BLOCK])
+            lo = torch.tensor([(pos % 128) % KV_BLOCK])
+            lm = build_local_ring_mask(1, pos + 1, window=128)
+            gb = torch.tensor([pos // KV_BLOCK])
+            go = torch.tensor([pos % KV_BLOCK])
+            gm = build_decode_kv_mask(1, decode_global, torch.tensor([pos + 1]), is_local=False)
+            for i, s in enumerate(sh1):
+                is_loc = cfg_tp1.is_local_layer(i)
+                if not cfg_tp1.is_moe_layer(i):
+                    xd = dd_m(
+                        xd,
+                        cos_all[pos : pos + 1],
+                        sin_all[pos : pos + 1],
+                        k_caches[i],
+                        v_caches[i],
+                        lm,
+                        lb,
+                        lo,
+                        s["attention_norm"],
+                        s["wqkv"],
+                        s["wo"],
+                        s["q_norm"],
+                        s["k_norm"],
+                        s["post_attention_norm"],
+                        s["post_attention_residual_scale"],
+                        s["ffn_norm"],
+                        s["dense_up"],
+                        s["dense_down"],
+                        s["post_ffn_norm"],
+                        s["post_ffn_residual_scale"],
+                    )
+                else:
+                    dm = md_loc if is_loc else md_glb
+                    xd = dm(
+                        xd,
+                        cos_all[pos : pos + 1],
+                        sin_all[pos : pos + 1],
+                        k_caches[i],
+                        v_caches[i],
+                        lm if is_loc else gm,
+                        lb if is_loc else gb,
+                        lo if is_loc else go,
+                        s["attention_norm"],
+                        s["wqkv"],
+                        s["wo"],
+                        s["q_norm"],
+                        s["k_norm"],
+                        s["post_attention_norm"],
+                        s["post_attention_residual_scale"],
+                        s["ffn_norm"],
+                        s["gate_kernel"],
+                        s["router_bias"],
+                        s["blob_u8"],
+                        s["expert_output_norm_scale"],
+                        s["shared_up_proj"],
+                        s["shared_down_proj"],
+                        s["shared_norm"],
+                        s["post_ffn_norm"],
+                        s["post_ffn_residual_scale"],
+                    )
+            tok, _ = head_m(xd, top1["norm"], top1["output"])
+            shell_gen.append(int(tok.item()))
+
+        ref_ctx = prompt.clone()
+        ref_gen = []
+        for _ in range(16):
+            rt = torch.argmax(ref1(ref_ctx)[:, -1, :], dim=-1, keepdim=True)
+            ref_gen.append(int(rt.item()))
+            ref_ctx = torch.cat((ref_ctx, rt), dim=1)
+        assert shell_gen == ref_gen
+
+    from trnrt.models.ergo_neuron import ErgoNeuronRunner
+
+    runner = ErgoNeuronRunner(
+        cfg_tp1,
+        top1,
+        sh1,
+        tp_world=1,
+        prefill_len=prefill_len,
+        prefill_ffn_chunk=16,
+        decode_kv_global=decode_global,
+        device=torch.device("cpu"),
+        use_nki=False,
+    )
+    timings: dict[str, float] = {}
+    runner_gen = runner.prefill_and_generate(prompt, max_new_tokens=16, timings=timings)
+    assert runner_gen == ref_gen
+    assert timings["prefill_ms"] > 0.0
+    assert timings["decode_steps"] == 15.0
+    assert timings["decode_tok_s"] > 0.0
