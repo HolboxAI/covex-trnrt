@@ -1,5 +1,22 @@
 **COVEX TrnRT** is a fork of [RunanywhereAI/trnrt](https://github.com/RunanywhereAI/trnrt) by [HolboxAI](https://github.com/HolboxAI) focused on pushing **GLM-5.3-Flash** up and right on the [InferenceX AgentX](benchmarks/README.md) Pareto curve on AWS Trainium2 (`trn2.48xlarge`). Only changes verified to beat the baseline curve (`≥ +3%` M tok/$ at matching concurrency, `≤ 2%` regression elsewhere, 5-shot GSM8K `≥ 97.0%`) merge into `main`; everything else stays on feature branches ([CONTRIBUTING-COVEX.md](CONTRIBUTING-COVEX.md)).
 
+## Amazon Ergo on Trainium2 (experimental)
+
+Branch `feat/ergo-mxfp4-trn2` holds a first port of [Amazon Ergo](https://huggingface.co/Amazon-FMR/Ergo) (1.1T MoE, 55B active, MXFP4 experts) to one `trn2.48xlarge`: one engine, tensor-parallel over 64 logical NeuronCores (16 chips, LNC 2). It is a kernel prototype. It does not serve requests yet, so it has no AgentX point.
+
+The table projects a 64-layer decode step from one layer timed on the device on 2 Dec 2026 (Neuron SDK 2.32, synthetic weights at Ergo's real shapes, `median_us` single-call sync and `chain=8` dependent chained runs). Correctness was checked against PyTorch references in the NKI simulator (`rel_l2 = 0.0` on MoE v1/v2), not against the released checkpoint. Repro commands, standalone MoE (`v1` vs `v2`) timings, routing deduplication stats, and compile/spill logs are in [docs/ERGO_GATE2.md](docs/ERGO_GATE2.md), [docs/ergo_gate2_v1_results.json](docs/ergo_gate2_v1_results.json), and [docs/ergo_gate2_v2_results.json](docs/ergo_gate2_v2_results.json).
+
+| Concurrency | Ergo build | Decode step, 64 layers (projected sync / chained) | Decode tok/s per user (chained / sync) | Sync Target | Ergo AgentX (P90 tok/s/u, M tok/$) | GLM-5.3-Flash on trn2 (P90 tok/s/u, M tok/$) |
+|---|---|---|---|---|---|---|
+| c1 | `v2` (FP8-rebased ring) | 165.3 ms / 54.3 ms at 8K; 202.3 ms / 88.7 ms at 128K | 18.4 / 6.0 at 8K; 11.3 / 4.9 at 128K | ≤ 80 ms sync | not measured | 66.3, 2.08M |
+| c4 | `v2` | not timed | – | – | not measured | 51.3, 3.60M |
+| c8 | `v2` | not timed | – | – | not measured | 27.6, 5.43M |
+| c16 | `v2` (FP8-rebased ring) | 251.0 ms / 140.7 ms at 8K | 7.1 / 4.0 | ≤ 130 ms sync | not measured | 14.2, 6.21M |
+| c24 | `v2` | not timed | – | – | not measured | 11.5, 8.13M |
+| c32 | `v2` | not timed | – | – | not measured | 10.8, 8.86M |
+
+The c1 and c16 rows are projected from a single layer timed at batch 1 and batch 16 (`0` spills across all 9 NEFFs). Standalone routed MoE `v2` improved over `v1` by **4.50×** sync / **5.68×** back-to-back at `B=1` (`1,845.1 -> 409.7 us` sync) and **13.48×** sync / **19.70×** back-to-back at `B=16` (`24,926.6 -> 1,848.8 us` sync; `98` distinct experts across `128` assignments). Both synchronized gates (`165.3 ms > 80 ms` and `251.0 ms > 130 ms`) were still missed, so serving work remains paused.
+
 ## GLM-5.3-Flash AgentX Baseline Curve
 
 <p align="center">

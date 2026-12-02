@@ -1,0 +1,450 @@
+{
+  "gate": "ergo-gate2-v2",
+  "model": "Amazon-FMR/Ergo",
+  "hardware": {
+    "instance_type": "trn2.48xlarge",
+    "tp_world": 64,
+    "lnc": 2,
+    "container_image": "public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.24.0.1.1.0-neuronx-py313-sdk2.32.0-ubuntu24.04@sha256:be11c204f419a63e2487b2124005156dad091fb9edbfcadf42d81b745e284c12"
+  },
+  "budget_ms": {
+    "b1_8k_sync_max_ms": 80.0,
+    "b16_8k_sync_max_ms": 130.0
+  },
+  "compile": {
+    "mode": "cpu-compile",
+    "backend": "neuron_neff",
+    "moe_version": "v2",
+    "include_standalone_moe": true,
+    "entries": [
+      {
+        "key": "02d04ca8ffffcf46d081ef425ca5585d",
+        "ok": true,
+        "seconds": 3.1900599002838135,
+        "returncode": 0,
+        "cpu_seconds": 13.611214,
+        "max_rss_gb": 5.919830322265625,
+        "peak_tree_rss_gb": 0.56732177734375,
+        "neff_bytes": 167397,
+        "args": [
+          "--logical-nc-config=2",
+          "--auto-cast=none",
+          "--verbose=35",
+          "-O2",
+          "--internal-backend-options=--enable-verifier=false --enable-nested-dynamic-loop",
+          "--internal-hlo2tensorizer-options=--modular-flow-mac-threshold=10 --experimental-unsafe-fp8e4m3fn-as-fp8e4m3",
+          "--model-type=transformer"
+        ],
+        "error": "",
+        "attempt": 1,
+        "kind": "component",
+        "moe_version": "v2",
+        "batch": 1,
+        "kv_len": 512,
+        "sb_spills": 0,
+        "psum_score": 0,
+        "dram_demotions": 0,
+        "curbb_max": 428,
+        "curbb_sum": 993,
+        "hlo_insts": 121
+      },
+      {
+        "key": "7b96284538fa96e51892ca840a4875e1",
+        "ok": true,
+        "seconds": 3.304111957550049,
+        "returncode": 0,
+        "cpu_seconds": 17.626053,
+        "max_rss_gb": 5.919830322265625,
+        "peak_tree_rss_gb": 0.57830810546875,
+        "neff_bytes": 221397,
+        "args": [
+          "--logical-nc-config=2",
+          "--auto-cast=none",
+          "--verbose=35",
+          "-O2",
+          "--internal-backend-options=--enable-verifier=false --enable-nested-dynamic-loop",
+          "--internal-hlo2tensorizer-options=--modular-flow-mac-threshold=10 --experimental-unsafe-fp8e4m3fn-as-fp8e4m3",
+          "--model-type=transformer"
+        ],
+        "error": "",
+        "attempt": 1,
+        "kind": "component",
+        "moe_version": "v2",
+        "batch": 1,
+        "kv_len": 8192,
+        "sb_spills": 0,
+        "psum_score": 0,
+        "dram_demotions": 0,
+        "curbb_max": 1481,
+        "curbb_sum": 2373,
+        "hlo_insts": 121
+      },
+      {
+        "key": "2e16a5cbaf118039d840ff8a8dff8b25",
+        "ok": true,
+        "seconds": 8.72279691696167,
+        "returncode": 0,
+        "cpu_seconds": 45.07946,
+        "max_rss_gb": 5.919830322265625,
+        "peak_tree_rss_gb": 0.6991195678710938,
+        "neff_bytes": 635893,
+        "args": [
+          "--logical-nc-config=2",
+          "--auto-cast=none",
+          "--verbose=35",
+          "-O2",
+          "--internal-backend-options=--enable-verifier=false --enable-nested-dynamic-loop",
+          "--internal-hlo2tensorizer-options=--modular-flow-mac-threshold=10 --experimental-unsafe-fp8e4m3fn-as-fp8e4m3",
+          "--model-type=transformer"
+        ],
+        "error": "",
+        "attempt": 1,
+        "kind": "component",
+        "moe_version": "v2",
+        "batch": 16,
+        "kv_len": 512,
+        "sb_spills": 0,
+        "psum_score": 0,
+        "dram_demotions": 0,
+        "curbb_max": 6608,
+        "curbb_sum": 15540,
+        "hlo_insts": 110
+      },
+      {
+        "key": "0ade1fc7d01935c93e97be9b12551813",
+        "ok": true,
+        "seconds": 11.82068395614624,
+        "returncode": 0,
+        "cpu_seconds": 70.819956,
+        "max_rss_gb": 5.919830322265625,
+        "peak_tree_rss_gb": 0.9114799499511719,
+        "neff_bytes": 1398168,
+        "args": [
+          "--logical-nc-config=2",
+          "--auto-cast=none",
+          "--verbose=35",
+          "-O2",
+          "--internal-backend-options=--enable-verifier=false --enable-nested-dynamic-loop",
+          "--internal-hlo2tensorizer-options=--modular-flow-mac-threshold=10 --experimental-unsafe-fp8e4m3fn-as-fp8e4m3",
+          "--model-type=transformer"
+        ],
+        "error": "",
+        "attempt": 1,
+        "kind": "component",
+        "moe_version": "v2",
+        "batch": 16,
+        "kv_len": 8192,
+        "sb_spills": 0,
+        "psum_score": 0,
+        "dram_demotions": 0,
+        "curbb_max": 11827,
+        "curbb_sum": 37620,
+        "hlo_insts": 110
+      },
+      {
+        "key": "dcec4fc91be40f607cea1dea30217ddb",
+        "ok": true,
+        "seconds": 8.090775728225708,
+        "returncode": 0,
+        "cpu_seconds": 40.483593,
+        "max_rss_gb": 5.919830322265625,
+        "peak_tree_rss_gb": 0.80462646484375,
+        "neff_bytes": 959960,
+        "args": [
+          "--logical-nc-config=2",
+          "--auto-cast=none",
+          "--verbose=35",
+          "-O2",
+          "--internal-backend-options=--enable-verifier=false --enable-nested-dynamic-loop",
+          "--internal-hlo2tensorizer-options=--modular-flow-mac-threshold=10 --experimental-unsafe-fp8e4m3fn-as-fp8e4m3",
+          "--model-type=transformer"
+        ],
+        "error": "",
+        "attempt": 1,
+        "kind": "component",
+        "moe_version": "v2",
+        "batch": 1,
+        "kv_len": 131072,
+        "sb_spills": 0,
+        "psum_score": 0,
+        "dram_demotions": 0,
+        "curbb_max": 23561,
+        "curbb_sum": 24453,
+        "hlo_insts": 121
+      },
+      {
+        "key": "a68a49acd0e2ff2f782eadc3d64df211",
+        "ok": true,
+        "seconds": 4.2644736766815186,
+        "returncode": 0,
+        "cpu_seconds": 35.5133,
+        "max_rss_gb": 5.919830322265625,
+        "peak_tree_rss_gb": 0.7280921936035156,
+        "neff_bytes": 739820,
+        "args": [
+          "--logical-nc-config=2",
+          "--auto-cast=none",
+          "--verbose=35",
+          "-O2",
+          "--internal-backend-options=--enable-verifier=false --enable-nested-dynamic-loop",
+          "--internal-hlo2tensorizer-options=--modular-flow-mac-threshold=10 --experimental-unsafe-fp8e4m3fn-as-fp8e4m3",
+          "--model-type=transformer"
+        ],
+        "error": "",
+        "attempt": 1,
+        "kind": "standalone_moe_v1",
+        "moe_version": "v1",
+        "batch": 1,
+        "kv_len": 0,
+        "sb_spills": 0,
+        "psum_score": 0,
+        "dram_demotions": 0,
+        "curbb_max": 9267,
+        "curbb_sum": 18576,
+        "hlo_insts": 17
+      },
+      {
+        "key": "03914988a3dee6eff34e891f7868ea71",
+        "ok": true,
+        "seconds": 70.33623743057251,
+        "returncode": 0,
+        "cpu_seconds": 401.142173,
+        "max_rss_gb": 5.919830322265625,
+        "peak_tree_rss_gb": 5.365253448486328,
+        "neff_bytes": 11658694,
+        "args": [
+          "--logical-nc-config=2",
+          "--auto-cast=none",
+          "--verbose=35",
+          "-O2",
+          "--internal-backend-options=--enable-verifier=false --enable-nested-dynamic-loop",
+          "--internal-hlo2tensorizer-options=--modular-flow-mac-threshold=10 --experimental-unsafe-fp8e4m3fn-as-fp8e4m3",
+          "--model-type=transformer"
+        ],
+        "error": "",
+        "attempt": 1,
+        "kind": "standalone_moe_v1",
+        "moe_version": "v1",
+        "batch": 16,
+        "kv_len": 0,
+        "sb_spills": 0,
+        "psum_score": 0,
+        "dram_demotions": 0,
+        "curbb_max": 148167,
+        "curbb_sum": 296344,
+        "hlo_insts": 17
+      },
+      {
+        "key": "7d30c7258af26a5a7332f6832734bb53",
+        "ok": true,
+        "seconds": 1.8794093132019043,
+        "returncode": 0,
+        "cpu_seconds": 10.422403,
+        "max_rss_gb": 5.919830322265625,
+        "peak_tree_rss_gb": 0.2967262268066406,
+        "neff_bytes": 76434,
+        "args": [
+          "--logical-nc-config=2",
+          "--auto-cast=none",
+          "--verbose=35",
+          "-O2",
+          "--internal-backend-options=--enable-verifier=false --enable-nested-dynamic-loop",
+          "--internal-hlo2tensorizer-options=--modular-flow-mac-threshold=10 --experimental-unsafe-fp8e4m3fn-as-fp8e4m3",
+          "--model-type=transformer"
+        ],
+        "error": "",
+        "attempt": 1,
+        "kind": "standalone_moe_v2",
+        "moe_version": "v2",
+        "batch": 1,
+        "kv_len": 0,
+        "sb_spills": 0,
+        "psum_score": 0,
+        "dram_demotions": 0,
+        "curbb_max": 428,
+        "curbb_sum": 862,
+        "hlo_insts": 10
+      },
+      {
+        "key": "3eb62a0d749006f5969031ea29edffc4",
+        "ok": true,
+        "seconds": 4.052809238433838,
+        "returncode": 0,
+        "cpu_seconds": 23.91975,
+        "max_rss_gb": 5.919830322265625,
+        "peak_tree_rss_gb": 0.634246826171875,
+        "neff_bytes": 373434,
+        "args": [
+          "--logical-nc-config=2",
+          "--auto-cast=none",
+          "--verbose=35",
+          "-O2",
+          "--internal-backend-options=--enable-verifier=false --enable-nested-dynamic-loop",
+          "--internal-hlo2tensorizer-options=--modular-flow-mac-threshold=10 --experimental-unsafe-fp8e4m3fn-as-fp8e4m3",
+          "--model-type=transformer"
+        ],
+        "error": "",
+        "attempt": 1,
+        "kind": "standalone_moe_v2",
+        "moe_version": "v2",
+        "batch": 16,
+        "kv_len": 0,
+        "sb_spills": 0,
+        "psum_score": 0,
+        "dram_demotions": 0,
+        "curbb_max": 6608,
+        "curbb_sum": 13624,
+        "hlo_insts": 10
+      }
+    ],
+    "status": "artifacts_ready",
+    "spill_status": "zero_spills",
+    "totals": {
+      "sb_spills": 0,
+      "psum_score": 0,
+      "dram_demotions": 0
+    },
+    "cases": [
+      [
+        1,
+        512
+      ],
+      [
+        1,
+        8192
+      ],
+      [
+        16,
+        512
+      ],
+      [
+        16,
+        8192
+      ],
+      [
+        1,
+        131072
+      ]
+    ],
+    "elapsed_s": 175.702
+  },
+  "device": {
+    "mode": "device",
+    "backend": "neuron_neff",
+    "moe_version": "v2",
+    "include_standalone_moe": true,
+    "rank": 0,
+    "world": 64,
+    "cases": [
+      [
+        1,
+        512
+      ],
+      [
+        1,
+        8192
+      ],
+      [
+        16,
+        512
+      ],
+      [
+        16,
+        8192
+      ],
+      [
+        1,
+        131072
+      ]
+    ],
+    "chain": 8,
+    "status": "timed",
+    "scope": "cached attention read and MoE with three TP reductions",
+    "completion": "single-call sync and dependent chain sync",
+    "timings": {
+      "b1_kv512": {
+        "median_us": 2545.9,
+        "p90_us": 2936.1,
+        "chained_median_us": 840.3
+      },
+      "b1_kv8192": {
+        "median_us": 2693.6,
+        "p90_us": 2801.6,
+        "chained_median_us": 869.5
+      },
+      "b16_kv512": {
+        "median_us": 3662.1,
+        "p90_us": 3774.0,
+        "chained_median_us": 1923.9
+      },
+      "b16_kv8192": {
+        "median_us": 4699.7,
+        "p90_us": 4797.1,
+        "chained_median_us": 3020.4
+      },
+      "b1_kv131072": {
+        "median_us": 5004.3,
+        "p90_us": 5071.3,
+        "chained_median_us": 3022.6
+      }
+    },
+    "component_projection_ms": {
+      "median_us": {
+        "b1_8k": 165.3,
+        "b16_8k": 250.98,
+        "b1_128k": 202.27
+      },
+      "chained_median_us": {
+        "b1_8k": 54.25,
+        "b16_8k": 140.67,
+        "b1_128k": 88.7
+      }
+    },
+    "within_component_budget": false,
+    "standalone_moe_us": {
+      "b1": {
+        "v1": {
+          "median_us": 1845.1,
+          "p90_us": 1988.5,
+          "back_to_back_median_us": 1579.5
+        },
+        "v2": {
+          "median_us": 409.7,
+          "p90_us": 529.0,
+          "back_to_back_median_us": 277.9
+        },
+        "speedup_v1_over_v2_sync": 4.5,
+        "speedup_v1_over_v2_back_to_back": 5.68
+      },
+      "b16": {
+        "v1": {
+          "median_us": 24926.6,
+          "p90_us": 25078.7,
+          "back_to_back_median_us": 24132.8
+        },
+        "v2": {
+          "median_us": 1848.8,
+          "p90_us": 1920.0,
+          "back_to_back_median_us": 1225.1
+        },
+        "speedup_v1_over_v2_sync": 13.48,
+        "speedup_v1_over_v2_back_to_back": 19.7
+      }
+    },
+    "routing_stats": {
+      "b1": {
+        "total_assignments": 8,
+        "distinct_experts": 8,
+        "max_tokens_per_expert": 1,
+        "duplicate_assignment_fraction": 0.0
+      },
+      "b16": {
+        "total_assignments": 128,
+        "distinct_experts": 98,
+        "max_tokens_per_expert": 3,
+        "duplicate_assignment_fraction": 0.2344
+      }
+    },
+    "elapsed_s": 76.524
+  }
+}
