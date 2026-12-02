@@ -30,11 +30,13 @@ tokens/sec/user and millions of tokens per dollar), building on branch `feat/erg
 - **HBM fit.** Sharded weights are 9.25 GiB/core at TP=64; with FP8 KV the 24 GiB/core headroom is
   12.75 GiB at 512K context tokens and 2.54 GiB at 3.2M tokens, so the 626 GB MXFP4 checkpoint fits
   with a 1M-token cache.
-- **Not verified here.** The `nki`-simulator tests are Linux/Neuron-only and move to Phase 1; bit-level
-  numerics against real weights are Phase 2 (needs the 626 GB download and the vLLM Ergo reference).
+- **CPU tests.** `pytest tests/test_ergo_mxfp4.py` on CPU: 11 passed, 7 skipped. The skips are the
+  `nki`-simulator tests (Linux/Neuron-only), which move to Phase 1 on the device. Bit-level numerics
+  against real weights are Phase 2 (needs the 626 GB download and the vLLM Ergo reference).
 
 ## Blockers
 
+- **Provisioning rule: `trn2` spot instances only, never on-demand.**
 - A `trn2.48xlarge` device host (Phase 1 onward).
 - The `Amazon-FMR/Ergo` checkpoint and tokenizer at a pinned revision (Phase 2).
 - A separate CPU load client (`c7i.48xlarge`) for the AgentX harness (Phase 5).
