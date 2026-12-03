@@ -26,7 +26,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
   has run on Trainium2 yet ([docs/MODELS.md](docs/MODELS.md)). GLM-5.3-Flash's code paths are unchanged.
 - Amazon Ergo (`ErgoForCausalLM`), experimental: the decoder, its released checkpoint layout with MXFP4 experts (decoded
   exactly, refit to per-row FP8 on a device) and expert-parallel routed experts. It matches transformers 5.25.1's Ergo on
-  CPU on a reduced random configuration and has not run on Trainium2 yet ([docs/MODELS.md](docs/MODELS.md)). Its chat
+  CPU on a reduced random configuration, and a first `trn2.48xlarge` run (tp 64) on the real weights gave correct
+  greedy output ([docs/MODELS.md](docs/MODELS.md)). The FP8 refit rounds the few values of the release's widest rows
+  that fall in e4m3's subnormal range (3 of the 16,128 routed experts), by at most ~8e-6 of their row's largest. Its chat
   format has the `ergo` reasoning and tool-call parsers, and its tokenizer is built from `tokenizer.json` (encoding as
   transformers 5.25.1's ErgoTokenizer does on the released files). A family can give the engine its own tokenizer
   loader, and the server finds the reasoning block's start in the prompt by the served family's own tag.
