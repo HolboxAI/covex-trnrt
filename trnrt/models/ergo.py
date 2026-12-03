@@ -196,10 +196,13 @@ def rope_tables(head_dim: int, theta: float, max_positions: int) -> torch.Tensor
 
 def rope_cos_sin(tables: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """cos, sin fp32 [T, head_dim / 2] of integer positions [T] from rope_tables: cos(a + b) and sin(a + b) of the high
-    and low parts' angles."""
-    hi = torch.bitwise_right_shift(positions, ROPE_SPLIT_BITS)
-    lo = torch.bitwise_and(positions, (1 << ROPE_SPLIT_BITS) - 1)
-    a, b = tables[0].index_select(0, hi), tables[1].index_select(0, lo)  # [T, 2, D / 2]
+    and low parts' angles. The split is fp32 arithmetic, exact below 2^24 positions (a power-of-two division and a
+    floor), not int64 shifts or integer division, whose lowering neuronx-cc has got wrong (models/decoder.py _head)."""
+    p = positions.to(torch.float32)
+    S = float(1 << ROPE_SPLIT_BITS)
+    hi = torch.floor(p / S)
+    lo = p - hi * S
+    a, b = tables[0].index_select(0, hi.long()), tables[1].index_select(0, lo.long())  # [T, 2, D / 2]
     ca, sa, cb, sb = a[:, 0], a[:, 1], b[:, 0], b[:, 1]
     return ca * cb - sa * sb, sa * cb + ca * sb
 
@@ -368,8 +371,8 @@ class ErgoForCausalLM(PlainDecoder):
         # The weight of each row for each of this rank's experts (0 where the row is not routed there): a comparison,
         # not a scatter.
         wl = ((ids.unsqueeze(-1) == layer.ep_ids.view(1, 1, -1)).to(torch.float32) * w.unsqueeze(-1)).sum(dim=1)
-        up, down = self._expert(layer, "w_up"), self._expert(layer, "w_down")  # [El, Im, H], [El, H, Im]
-        y = torch.einsum("eti,ehi->eth", relu2(torch.einsum("th,eih->eti", x, up)), down)  # [El, T, H]
+        a = self._expert_mm("th,eih->eti", x, layer.w_up, layer.w_up_scale)  # [El, T, Im]
+        y = self._expert_mm("eti,ehi->eth", relu2(a), layer.w_down, layer.w_down_scale)  # [El, T, H]
         y = self._norm(y, layer.expert_norm.unsqueeze(1))
         routed = torch.einsum("eth,te->th", y.float(), wl)
         shared = F.linear(relu2(F.linear(x, layer.shared_up)), layer.shared_down)
@@ -377,10 +380,15 @@ class ErgoForCausalLM(PlainDecoder):
         shared = self._norm(both[:, H:].to(self.dtype), layer.shared_norm)
         return both[:, :H].to(self.dtype) + shared
 
-    def _expert(self, layer, name: str) -> torch.Tensor:
-        """A rank's expert weights in the model dtype: FP8 times its per-row scale (exact), or as stored."""
-        w, s = getattr(layer, name), getattr(layer, name + "_scale")
-        return w if s is None else (w.float() * s).to(self.dtype)
+    def _expert_mm(self, eq: str, x: torch.Tensor, w: torch.Tensor, s: torch.Tensor | None) -> torch.Tensor:
+        """einsum(eq, x, the experts' weights w [El, out, in]) in the model dtype. FP8 weights are cast (exact) and their
+        per-row scale s [El, out, 1] multiplies the output columns instead of the weights: a power of two commutes with
+        every rounding of the sums, so the result is bit for bit that of the dequantized weights, without an fp32 or
+        scaled copy of [El, out, in] (~1 GB a layer at tp 64)."""
+        y = torch.einsum(eq, x, w.to(self.dtype))
+        if s is None:
+            return y
+        return y * s.to(self.dtype).view(s.shape[0], 1, s.shape[1])
 
     # -- the model's ends --------------------------------------------------------------------------------------
 
