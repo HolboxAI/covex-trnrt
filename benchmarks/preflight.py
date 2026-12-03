@@ -42,7 +42,13 @@ def expected(engine_args: str) -> dict:
     return {"preset": value("--preset"), "spec_synth_al": float(al) if al is not None else None}
 
 
-def mismatch(info: object, engine_args: str) -> str | None:
+def mismatch(
+    info: object,
+    engine_args: str,
+    *,
+    tp_size: int = TP,
+    skip_preset_check: bool = False,
+) -> str | None:
     """None if /server_info shows one engine of the build, else what differs."""
     if not isinstance(info, dict):
         return "its /server_info is not a JSON object"
@@ -51,15 +57,16 @@ def mismatch(info: object, engine_args: str) -> str | None:
         why.append(
             f"it serves {info.get('dp_size')} engines (dp_size) where a point is one: start it with benchmarks/serve.sh"
         )
-    if info.get("tp_size") != TP:
-        why.append(f"its tp_size is {info.get('tp_size')}, a point's engine is {TP} ranks (8 chips)")
-    if info.get("preset") != want["preset"]:
-        why.append(f"its preset is {info.get('preset')!r}, the build's is {want['preset']!r}")
-    got = info.get("spec_synth_al")
-    n = acceptance_mode._number(got)
-    same = got is None if want["spec_synth_al"] is None else n is not None and abs(n - want["spec_synth_al"]) < 1e-9
-    if not same:
-        why.append(f"its spec_synth_al is {got!r}, the build's is {want['spec_synth_al']!r}")
+    if info.get("tp_size") != tp_size:
+        why.append(f"its tp_size is {info.get('tp_size')}, a point's engine is {tp_size} ranks")
+    if not skip_preset_check:
+        if info.get("preset") != want["preset"]:
+            why.append(f"its preset is {info.get('preset')!r}, the build's is {want['preset']!r}")
+        got = info.get("spec_synth_al")
+        n = acceptance_mode._number(got)
+        same = got is None if want["spec_synth_al"] is None else n is not None and abs(n - want["spec_synth_al"]) < 1e-9
+        if not same:
+            why.append(f"its spec_synth_al is {got!r}, the build's is {want['spec_synth_al']!r}")
     return "; ".join(why) or None
 
 
@@ -73,7 +80,12 @@ def main(argv: list[str] | None = None, get=fetch, sleep=time.sleep) -> int:
     ap.add_argument("point", help="a row of benchmarks/points.csv")
     ap.add_argument("url", help="the server, e.g. http://127.0.0.1:8000")
     ap.add_argument("--wait", type=float, default=120.0, help="seconds to retry a server that does not answer")
+    ap.add_argument("--tp-size", type=int, default=TP, help="expected tensor-parallel ranks (32 GLM, 64 Ergo)")
+    ap.add_argument("--skip-preset-check", action="store_true", help="skip GLM preset/spec_synth_al checks")
+    ap.add_argument("--skip-acceptance-check", action="store_true", help="skip GLM acceptance-mode stats check")
     a = ap.parse_args(argv)
+    if a.tp_size < 1:
+        ap.error("--tp-size must be positive")
     p = points().get(a.point)
     if p is None:
         print(f"preflight: no point {a.point!r}: `python3 -I benchmarks/points.py list`", file=sys.stderr)
@@ -90,10 +102,13 @@ def main(argv: list[str] | None = None, get=fetch, sleep=time.sleep) -> int:
                 print(f"preflight: {a.url}/server_info did not answer: {e}", file=sys.stderr)
                 return 2
             sleep(2.0)
-    why = mismatch(info, p["engine_args"])
+    why = mismatch(info, p["engine_args"], tp_size=a.tp_size, skip_preset_check=a.skip_preset_check)
     if why:
         print(f"refused: {a.url} is not one engine of build {p['build']} ({p['engine_args']}): {why}", file=sys.stderr)
         return 2
+    if a.skip_acceptance_check:
+        print(f"preflight: {a.url} passed tp_size={a.tp_size} check for {a.point}")
+        return 0
     expect = "golden" if expected(p["engine_args"])["spec_synth_al"] is not None else "real"
     wait = str(max(0.0, deadline - time.monotonic()))
     rc = acceptance_mode.main(

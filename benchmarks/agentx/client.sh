@@ -30,10 +30,16 @@ build=$(P build)
 : "${TOKENIZER:?set TOKENIZER to the tokenizer directory}"
 AGENTX=${AGENTX:-agentx}
 AGENTX_PYTHON=${AGENTX_PYTHON:-python3}
+MODEL=${MODEL:-glm}
+CHIPS=${CHIPS:-8}
+TP_SIZE=${TP_SIZE:-32}
 WANT_VERSION=1.0.12
 
 WAIT=${PREFLIGHT_WAIT:-3600}
 pre=(python3 -I "$here/../preflight.py" "$point" "$url" --wait "$WAIT")
+if [ "$TP_SIZE" != "32" ]; then
+  pre+=(--tp-size "$TP_SIZE" --skip-preset-check --skip-acceptance-check)
+fi
 if [ "$dry" = 0 ]; then
   [ ! -e "$out" ] || { echo "$out exists: give each run a new directory" >&2; exit 2; }
   v=$("$AGENTX_PYTHON" -c 'import importlib.metadata as m; print(m.version("agentx-harness"))' 2>/dev/null || echo none)
@@ -43,7 +49,7 @@ fi
 
 pin=()
 [ -z "${CPUS:-}" ] || pin=(taskset -c "$CPUS")
-cmd=(${pin[@]+"${pin[@]}"} "$AGENTX" profile --url "$url" --endpoint /v1/chat/completions --model glm
+cmd=(${pin[@]+"${pin[@]}"} "$AGENTX" profile --url "$url" --endpoint /v1/chat/completions --model "$MODEL"
   --tokenizer "$TOKENIZER" --tokenizer-trust-remote-code --max-context-length 1048576 --concurrency "$conc"
   --public-dataset semianalysis_cc_traces_weka_062126 --output-artifact-dir "$out/artifacts")
 [ "$dry" = 0 ] || echo "+ ${pre[*]}"
@@ -52,4 +58,4 @@ echo "+ ${cmd[*]}"
 [ "$dry" = 1 ] && exit 0
 mkdir -p "$out"
 "${cmd[@]}" 2>&1 | tee "$out/harness.log"
-python3 -I "$here/score.py" "$out/artifacts" --chips 8 --label "$point" | tee "$out/score.json"
+python3 -I "$here/score.py" "$out/artifacts" --chips "$CHIPS" --label "$point" | tee "$out/score.json"

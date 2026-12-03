@@ -310,6 +310,15 @@ class LLMEngine:
     # without it (the tests' fake engines), which then serves none of them.
     host_sampling: HostSampling | None = None
 
+    def __new__(cls, cfg: EngineConfig | None = None, scheduling: Scheduling | None = None):
+        if cls is LLMEngine and cfg is not None:
+            path = resolve_model_path(cfg.model_path, cfg.model_revision)
+            if ModelConfig.from_pretrained(path).architecture == "ErgoForCausalLM":
+                from .ergo_engine import ErgoEngine
+
+                return ErgoEngine(cfg, scheduling)
+        return super().__new__(cls)
+
     def __init__(self, cfg: EngineConfig, scheduling: Scheduling | None = None):
         self.cfg = cfg
         # Host-only scheduling settings (policy, priorities, queue limits, eviction): outside cfg, which keys the graphs.
