@@ -1,0 +1,91 @@
+"""Per-rank (TP=64) Ergo decode primitives — torch-native references for the serving loop.
+
+One rank holds 1 Q head + 1 replicated KV head for attention and its MoE expert shard; the
+residual stream [H] and the norms/residual scales are replicated. These return the per-rank
+partials; the serving loop AllReduce's them across the 64 ranks and applies the residual gates.
+
+Layouts match ergo_loader.load_attention_rank / load_moe_rank and ergo.ErgoBlock.forward.
+"""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+
+from .ergo import ErgoConfig, ErgoResidual, route_ergo_topk, apply_gptj_rope, dequant_mxfp4
+from ..kernels.ergo_gqa import ergo_gqa_decode_torch_ref, HEAD_DIM
+
+
+def _rms(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+    return F.rms_norm(x.float(), (x.shape[-1],), w.float(), eps)
+
+
+def _rope_table(position: int, cfg: ErgoConfig) -> tuple[torch.Tensor, torch.Tensor]:
+    ch = torch.arange(0, HEAD_DIM, 2, dtype=torch.float32)
+    inv = 1.0 / (cfg.rope_theta ** (ch / HEAD_DIM))
+    ang = float(position) * inv.double()
+    return torch.cos(ang).float().unsqueeze(0), torch.sin(ang).float().unsqueeze(0)
+
+
+def rank_decode_attention(attn_shard: dict, attn_in: torch.Tensor, position: int,
+                          k_cache: torch.Tensor, v_cache: torch.Tensor, kv_len: int,
+                          cfg: ErgoConfig, is_local: bool) -> torch.Tensor:
+    """This rank's attention partial [H]: 1 Q head over 1 KV head, wo applied.
+    attn_in [H] BF16 (attention-normed). k_cache/v_cache [S, 128] (K normed+rotated, V raw)."""
+    qkv = F.linear(attn_in.to(torch.bfloat16), attn_shard["wqkv"])       # [3*d]
+    q, k, v = qkv.split((HEAD_DIM, HEAD_DIM, HEAD_DIM))
+    q = _rms(q, attn_shard["q_norm"], cfg.rms_norm_eps).to(torch.bfloat16)
+    k = _rms(k, attn_shard["k_norm"], cfg.rms_norm_eps).to(torch.bfloat16)
+    if is_local:
+        cos, sin = _rope_table(position, cfg)
+        q = apply_gptj_rope(q.view(1, 1, HEAD_DIM), cos, sin).view(HEAD_DIM)
+        k = apply_gptj_rope(k.view(1, 1, HEAD_DIM), cos, sin).view(HEAD_DIM)
+    return ergo_gqa_decode_torch_ref(
+        q.unsqueeze(0), k_cache.unsqueeze(0), v_cache.unsqueeze(0),
+        torch.tensor([kv_len]), attn_shard["wo"],
+        is_local=is_local, window=cfg.local_attention_window,
+    )[0]
+
+
+def rank_decode_moe(moe_shard: dict, ffn_in: torch.Tensor, cfg: ErgoConfig):
+    """This rank's MoE partials: routed [top_k, H] (pre-norm, pre-weight) and shared [H], plus
+    (weights, idx) for the caller. The caller AllReduce's routed/shared, then applies per-expert
+    RMSNorm + weight sum + shared norm."""
+    w, idx = route_ergo_topk(ffn_in.unsqueeze(0), moe_shard["gate_kernel"], moe_shard["router_bias"],
+                             cfg.num_experts_per_tok, cfg.moe_routed_scaling_factor)
+    routed = torch.zeros(cfg.num_experts_per_tok, cfg.hidden_size, dtype=torch.float32)
+    for slot in range(cfg.num_experts_per_tok):
+        e = int(idx[0, slot].item())
+        w_up = dequant_mxfp4(moe_shard["up_proj"][e], moe_shard["up_proj_scale"][e], dtype=torch.bfloat16)
+        w_dn = dequant_mxfp4(moe_shard["down_proj"][e], moe_shard["down_proj_scale"][e], dtype=torch.bfloat16)
+        act = F.relu(F.linear(ffn_in.to(torch.bfloat16), w_up).float()).square().to(torch.bfloat16)
+        routed[slot] = F.linear(act, w_dn)[0].float()
+    su = F.linear(ffn_in.to(torch.bfloat16), moe_shard["shared_up_proj"])
+    sa = F.relu(su.float()).square().to(torch.bfloat16)
+    shared = F.linear(sa, moe_shard["shared_down_proj"])[0].float()
+    return routed, shared, w, idx
+
+
+def _residual_gate(branch: torch.Tensor, residual: torch.Tensor, norm_w: torch.Tensor,
+                   residual_scale: torch.Tensor, cfg: ErgoConfig) -> torch.Tensor:
+    """post_*_norm -> ErgoResidual gate (variance-preserving), as in ErgoBlock.forward."""
+    b = F.rms_norm(branch.float(), (cfg.hidden_size,), norm_w.float(), cfg.rms_norm_eps)
+    r = ErgoResidual(cfg.hidden_size)
+    r.scale.data = residual_scale
+    return r(b, residual)  # FP32
+
+
+def decode_combine(attn_partial: torch.Tensor, routed_partial: torch.Tensor, shared_partial: torch.Tensor,
+                   x_last: torch.Tensor, w: torch.Tensor, idx: torch.Tensor, moe_shard: dict,
+                   norms: dict, cfg: ErgoConfig) -> torch.Tensor:
+    """Combine AllReduce'd partials into one decode-step output [H] (FP32).
+    attn_partial [H]; routed_partial [top_k, H]; shared_partial [H] (all full, post-reduce).
+    x_last [H] is the residual input. moe_shard holds the replicated per-expert + shared norms."""
+    h = _residual_gate(attn_partial, x_last, norms["post_attention_norm"],
+                       norms["post_attention_residual"], cfg)
+    routed_normed = F.rms_norm(routed_partial.float(), (cfg.hidden_size,), None, cfg.rms_norm_eps)
+    exp_scales = moe_shard["expert_output_norm_scale"][idx[0]].float()          # [top_k, H]
+    routed_out = torch.sum(w[0].unsqueeze(-1) * routed_normed * exp_scales, dim=0)   # [H]
+    shared_out = _rms(shared_partial, moe_shard["shared_norm"], cfg.rms_norm_eps)
+    ffn_out = (routed_out + shared_out).to(torch.bfloat16)
+    return _residual_gate(ffn_out, h, norms["post_ffn_norm"], norms["post_ffn_residual"], cfg)
