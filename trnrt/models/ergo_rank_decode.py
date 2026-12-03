@@ -12,8 +12,8 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from .ergo import ErgoConfig, ErgoResidual, route_ergo_topk, apply_gptj_rope, dequant_mxfp4
-from ..kernels.ergo_gqa import ergo_gqa_decode_torch_ref, HEAD_DIM
+from .ergo import ErgoConfig, ErgoResidual, route_ergo_topk, apply_gptj_rope, dequant_mxfp4, ErgoRotaryTable
+from ..kernels.ergo_gqa import ergo_gqa_decode_torch_ref, ergo_gqa_rank_torch_ref, HEAD_DIM
 
 
 def _rms(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
@@ -158,6 +158,52 @@ def decode_forward(embed: torch.Tensor, layers: list, final_norm: torch.Tensor, 
         x = out.to(torch.bfloat16)
     h = F.rms_norm(x.float(), (cfg.hidden_size,), final_norm.float(), cfg.rms_norm_eps)
     return F.linear(h.to(torch.bfloat16), head)
+
+
+def prefill_step(attn_shard: dict, moe_shard: dict | None, dense_shard: dict | None, norms: dict,
+                 x: torch.Tensor, positions: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
+                 slot_start: int, layer_idx: int, cfg: ErgoConfig,
+                 reduce=lambda t: t) -> torch.Tensor:
+    """Per-rank prefill step for S tokens (single chunk). x [S, H] -> out [S, H] (FP32).
+    Computes + stores K/V, then multi-token causal/window attention, MoE/dense, residual gates."""
+    S = x.shape[0]
+    is_local = cfg.is_local_layer(layer_idx)
+    attn_in = _rms(x, norms["attention_norm"], cfg.rms_norm_eps).to(torch.bfloat16)
+    rotary = ErgoRotaryTable(HEAD_DIM, cfg.max_position_embeddings, cfg.rope_theta)
+    cos, sin = (rotary.cos_sin(positions) if is_local else (None, None))
+    # compute + store K/V (normed + rotated)
+    qkv = F.linear(attn_in, attn_shard["wqkv"])                         # [S, 3*d]
+    _, k, v = qkv.split((HEAD_DIM, HEAD_DIM, HEAD_DIM), dim=-1)
+    k = _rms(k, attn_shard["k_norm"], cfg.rms_norm_eps).to(torch.bfloat16)
+    if is_local:
+        k = apply_gptj_rope(k.view(1, S, 1, HEAD_DIM), cos, sin).view(S, HEAD_DIM)
+    k_cache[slot_start:slot_start + S] = k
+    v_cache[slot_start:slot_start + S] = v
+    # attention (multi-token over the S-token sequence) -> rank partial [S, H]
+    attn_partial = ergo_gqa_rank_torch_ref(
+        attn_in, attn_shard["wqkv"], attn_shard["wo"], attn_shard["q_norm"], attn_shard["k_norm"],
+        cos, sin, is_local=is_local, window=cfg.local_attention_window,
+    )
+    attn_full = reduce(attn_partial)
+    h = _residual_gate(attn_full, x, norms["post_attention_norm"], norms["post_attention_residual"], cfg)
+    ffn_in = _rms(h, norms["ffn_norm"], cfg.rms_norm_eps).to(torch.bfloat16)
+    if moe_shard is not None:
+        out_rows = []
+        for t in range(S):
+            routed, shared, w, idx = rank_decode_moe(moe_shard, ffn_in[t], cfg)
+            routed_full = reduce(routed)
+            shared_full = reduce(shared)
+            routed_normed = F.rms_norm(routed_full.float(), (cfg.hidden_size,), None, cfg.rms_norm_eps)
+            exp_scales = moe_shard["expert_output_norm_scale"][idx[0]].float()
+            routed_out = torch.sum(w[0].unsqueeze(-1) * routed_normed * exp_scales, dim=0)
+            shared_out = _rms(shared_full, moe_shard["shared_norm"], cfg.rms_norm_eps)
+            ffn_out = (routed_out + shared_out).to(torch.bfloat16)
+            out_rows.append(_residual_gate(ffn_out, h[t], norms["post_ffn_norm"], norms["post_ffn_residual"], cfg))
+        return torch.stack(out_rows)
+    u = F.relu(F.linear(ffn_in, dense_shard["up"]).float()).square().to(torch.bfloat16)
+    ffn_partial = F.linear(u, dense_shard["down"]).float()
+    ffn_out = reduce(ffn_partial).to(torch.bfloat16)
+    return _residual_gate(ffn_out, h, norms["post_ffn_norm"], norms["post_ffn_residual"], cfg)
 
 
 def decode_step(attn_shard: dict, moe_shard: dict | None, dense_shard: dict | None, norms: dict,
