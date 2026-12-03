@@ -126,6 +126,8 @@ class ModelConfig:
         from . import glm5_next
 
         arch = (c.get("architectures") or [None])[0]
+        if arch == "ErgoForCausalLM":
+            return _ergo_config(cls, c, eos_ids)
         if arch not in glm5_next.ARCHITECTURES:
             raise NotImplementedError(f"architecture {arch} is not supported (have {list(glm5_next.ARCHITECTURES)})")
         return glm5_next.config_from_hf(cls, c, eos_ids)
@@ -156,3 +158,54 @@ class ModelConfig:
         specs = self.attn_layers or ()
         return sum(s.num_kv_heads * (s.head_dim + s.v_head_dim) for s in specs
                    if not isinstance(s, LinearSpec)) * torch.finfo(dtype).bits // 8
+
+
+def _ergo_config(cls, c: dict, eos_ids: tuple[int, ...]) -> "ModelConfig":
+    """Map Amazon-FMR/Ergo's config.json to a ModelConfig (architecture="ergo").
+
+    Ergo: 64 layers = 1 dense (ReLU^2) + 63 MoE (256 experts, sigmoid top-8, MXFP4), hybrid
+    attention (48 local sliding-window GPT-J RoPE + 16 global NoPE, GQA 64Q/8KV d=128), a F32
+    residual stream with variance-preserving gates, and 1 shared expert of 2x moe_intermediate.
+    The sliding window (local_attention_window) is consumed by the Ergo attention kernels, not
+    AttnSpec."""
+    d = int(c["head_dim"])
+    n = int(c["num_hidden_layers"])
+    every = int(c["global_attention_every_n_layers"])
+    attn = []
+    for i in range(n):
+        is_local = (i + 1) % every != 0
+        attn.append(AttnSpec(
+            num_heads=int(c["num_attention_heads"]),
+            num_kv_heads=int(c["num_key_value_heads"]),
+            head_dim=d, v_head_dim=d,
+            rope_dim=d // 2 if is_local else 0,   # GPT-J complex RoPE on local layers, NoPE on global
+            rope_theta=float(c["rope_theta"]),
+            scale=float(d) ** -0.5,
+        ))
+    shared = int(c.get("shared_intermediate_size", 0))
+    moe_i = int(c["moe_intermediate_size"])
+    return cls(
+        architecture="ergo",
+        vocab_size=int(c["vocab_size"]),
+        hidden_size=int(c["hidden_size"]),
+        intermediate_size=int(c.get("first_dense_intermediate_size", 0)),
+        num_layers=n,
+        num_heads=int(c["num_attention_heads"]),
+        num_kv_heads=int(c["num_key_value_heads"]),
+        head_dim=d,
+        rms_norm_eps=float(c["rms_norm_eps"]),
+        rope_theta=float(c["rope_theta"]),
+        max_position_embeddings=int(c["max_position_embeddings"]),
+        tie_word_embeddings=bool(c.get("tie_word_embeddings", False)),
+        eos_token_ids=eos_ids,
+        num_experts=int(c["num_experts"]),
+        num_experts_per_tok=int(c["num_experts_per_tok"]),
+        moe_intermediate_size=moe_i,
+        norm_topk_prob=True,
+        moe_layers=tuple(range(1, n)),            # layer 0 is dense
+        attn_layers=tuple(attn),
+        router_scoring="sigmoid",
+        router_bias=True,
+        routed_scaling_factor=float(c["moe_routed_scaling_factor"]),
+        n_shared_experts=(shared // moe_i) if shared else 0,
+    )
