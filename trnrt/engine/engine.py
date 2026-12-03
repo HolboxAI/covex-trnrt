@@ -379,8 +379,14 @@ class LLMEngine:
         from transformers import AutoTokenizer
 
         self.tokenizer: Any  # a transformers tokenizer, or None for token-id-only use
+        # A family whose tokenizer AutoTokenizer cannot build here gives its own loader (Amazon Ergo: its tokenizer class
+        # needs transformers 5.25, and its reasoning and tool-call tags must survive the server's decode).
+        from ..models import families
+
+        fam = families.module(self.mcfg.architecture)
+        load_tokenizer = getattr(fam, "load_tokenizer", None) or AutoTokenizer.from_pretrained
         try:
-            self.tokenizer = AutoTokenizer.from_pretrained(path)
+            self.tokenizer = load_tokenizer(path)
         except (OSError, ValueError, TypeError):
             self.tokenizer = None  # token-id-only use; stop strings need one
         self.device = self.runner.device

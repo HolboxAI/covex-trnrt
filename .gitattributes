@@ -6,3 +6,5 @@ tests/reference/deepseek_v41/engram.py -text
 tests/reference/deepseek_v41/LICENSE -text
 tests/fixtures/DeepSeek-V4.1-Flash-config.json -text
 tests/fixtures/DeepSeek-V4.1-Flash-inference-config.json -text
+tests/fixtures/Ergo-chat_template.jinja -text
+tests/fixtures/LICENSE-Ergo -text

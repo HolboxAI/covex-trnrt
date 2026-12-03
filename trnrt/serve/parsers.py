@@ -9,7 +9,9 @@ what else ends or reopens the block and in whether the text is kept verbatim. To
 - `qwen3_coder`: `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`, the layout of
   the Qwen3.5 family's chat template;
 - `deepseek_v41`: DeepSeek-V4.1's DSML block, `<｜DSML｜ calls>` around `<｜DSML｜ invoke name="NAME">` calls with
-  `<｜DSML｜ parameter name="KEY" string="true|false">VALUE</｜DSML｜ parameter>` arguments.
+  `<｜DSML｜ parameter name="KEY" string="true|false">VALUE</｜DSML｜ parameter>` arguments;
+- `ergo`: Amazon Ergo's `<ctrl3>{"name": NAME, "arguments": {...}}<ctrl4>`, one JSON call per block (its reasoning is
+  `<ctrl1> ... <ctrl2>`, the `ergo` reasoning format).
 
 The streaming parser is one state machine over the detokenized text. It holds back any suffix that could still become a
 tag, so a tag is never streamed as content or reasoning. A tool call is announced (index, id, name) once its name is
@@ -84,6 +86,18 @@ DSML_INVOKE_OPEN, DSML_INVOKE_CLOSE = f"<{DSML} invoke", f"</{DSML} invoke>"
 DSML_PARAM_OPEN, DSML_PARAM_CLOSE = f"<{DSML} parameter", f"</{DSML} parameter>"
 _DSML_NAME_RE = re.compile(r'\s*name="(.*?)">', re.DOTALL)
 _DSML_PARAM_RE = re.compile(r' name="(.*?)" string="(true|false)">', re.DOTALL)
+
+# Amazon Ergo writes every assistant turn as `<ctrl1>REASONING<ctrl2>CONTENT`, then any number of calls
+# `<ctrl3>{"name":NAME,"arguments":ARGS}<ctrl4>` (the name first, ARGS a JSON object), then `<ctrl100>`, its EOS: the
+# release's chat_template.jinja and the response_template of its tokenizer_config.json
+# (https://huggingface.co/Amazon-FMR/Ergo-bf16/blob/main/tokenizer_config.json, revision
+# 746d7568105afa62f08e88f7632cef007897e1be), which keeps reasoning and content unstripped. The tags are special tokens in
+# its tokenizer.json; trnrt/models/ergo.py load_tokenizer marks <ctrl1> to <ctrl4> non-special, so the server's
+# skip_special_tokens decode keeps them, as GLM's added tags are kept.
+ERGO_THINK_OPEN, ERGO_THINK_CLOSE = "<ctrl1>", "<ctrl2>"
+ERGO_CALL_OPEN, ERGO_CALL_CLOSE = "<ctrl3>", "<ctrl4>"
+_ERGO_NAME_RE = re.compile(r'\s*\{\s*"name"\s*:\s*("(?:[^"\\]|\\.)*")', re.DOTALL)
+_ERGO_ARGS_RE = re.compile(r'\s*,\s*"arguments"\s*:\s*', re.DOTALL)
 
 # Every tag that can appear inside a tool block, held back when the text so far ends with part of one.
 _BLOCK_TAGS = (TOOL_CLOSE, ARG_KEY_OPEN, ARG_KEY_CLOSE, ARG_VALUE_OPEN, ARG_VALUE_CLOSE)
@@ -287,6 +301,9 @@ REASONING_PARSERS: dict[str, ReasoningFormat] = {
     # DeepSeek-V4.1: the template opens the block in the prompt in thinking mode (`<｜Assistant｜><think>`) and closes
     # it in chat mode; reasoning ends only at `</think>` (encoding.py parse_message_from_completion_text)
     "deepseek_v41": ReasoningFormat(THINK_OPEN, THINK_CLOSE, verbatim=True),
+    # Amazon Ergo: the template opens the block in the prompt (`Assistant<ctrl0><ctrl1>`, closed at once with
+    # enable_thinking false); reasoning and answer are written back unstripped, so both are kept as written
+    "ergo": ReasoningFormat(ERGO_THINK_OPEN, ERGO_THINK_CLOSE, tool_start=ERGO_CALL_OPEN, verbatim=True),
 }
 
 
@@ -415,12 +432,52 @@ class _DsmlFormat(_ToolFormat):
         return "{" + ", ".join(parts) if parts else ""
 
 
-_GLM, _XML, _DSML = _GlmFormat(), _XmlFormat(), _DsmlFormat()
+class _ErgoFormat(_ToolFormat):
+    """Amazon Ergo's calls (see ERGO_CALL_OPEN above): each block is one JSON object. The call is announced once its
+    name, the object's first member, is a complete JSON string; its arguments are sent whole when the block ends, as
+    json.dumps of the parsed object, so nothing streamed is ever retracted. A block whose arguments do not parse (the
+    output cut off inside it) gives their raw text after `"arguments":`; a block without a name is returned as content.
+    The content keeps its whitespace, as the release's response template does."""
+
+    opener, closer, tags = ERGO_CALL_OPEN, ERGO_CALL_CLOSE, (ERGO_CALL_CLOSE,)
+    strip_content = False
+
+    def scan(self, body, done):
+        m = _ERGO_NAME_RE.match(body)
+        if m is None:
+            return [_View(None if not done else "")]
+        try:
+            name = json.loads(m.group(1))
+        except ValueError:
+            name = ""
+        return [_View(name if isinstance(name, str) else "", body[m.end() :], done)]
+
+    def arguments(self, view, complete, props):  # noqa: ARG002  the model writes JSON-typed arguments
+        if not complete:
+            return ""
+        m = _ERGO_ARGS_RE.match(view.args)
+        if m is None:
+            return "{}"
+        raw = view.args[m.end() :]
+        try:
+            value, _ = json.JSONDecoder().raw_decode(raw)
+        except ValueError:
+            return raw.rstrip().removesuffix("}").rstrip()
+        if isinstance(value, str):  # arguments written as a JSON string holding the object
+            try:
+                value = json.loads(value)
+            except ValueError:
+                return json.dumps(value, ensure_ascii=False)
+        return json.dumps(value, ensure_ascii=False) if _finite(value) else raw
+
+
+_GLM, _XML, _DSML, _ERGO = _GlmFormat(), _XmlFormat(), _DsmlFormat(), _ErgoFormat()
 TOOL_PARSERS: dict[str, _ToolFormat] = {
     "glm45": _GLM,
     "glm47": _GLM,
     "qwen3_coder": _XML,
     "deepseek_v41": _DSML,
+    "ergo": _ERGO,
 }
 DEFAULT_REASONING_PARSER, DEFAULT_TOOL_PARSER = "glm45", "glm47"
 

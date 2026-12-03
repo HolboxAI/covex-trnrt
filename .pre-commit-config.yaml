@@ -19,7 +19,7 @@ repos:
       - id: debug-statements
       - id: detect-private-key
       - id: end-of-file-fixer
-        exclude: &traced ^(trnrt/(kernels|models)/|tests/fixtures/(LICENSE-|Qwen3\.8-27B-chat_template\.jinja|GLM-5\.3-chat_template\.jinja|DeepSeek-V4\.1-Flash-chat_template\.jinja|deepseek_v41_encoding/)|tests/fixtures/deepseek_v41/convert\.py\.txt$|tests/reference/deepseek_v41_encoding\.py$|tests/reference/deepseek_v41/(model\.py|engram\.py|LICENSE)$)
+        exclude: &traced ^(trnrt/(kernels|models)/|tests/fixtures/(LICENSE-|Qwen3\.8-27B-chat_template\.jinja|GLM-5\.3-chat_template\.jinja|DeepSeek-V4\.1-Flash-chat_template\.jinja|Ergo-chat_template\.jinja|deepseek_v41_encoding/)|tests/fixtures/deepseek_v41/convert\.py\.txt$|tests/reference/deepseek_v41_encoding\.py$|tests/reference/deepseek_v41/(model\.py|engram\.py|LICENSE)$)
       - id: mixed-line-ending
         args: [--fix=lf]
         exclude: *traced

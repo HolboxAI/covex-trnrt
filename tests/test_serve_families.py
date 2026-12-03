@@ -22,11 +22,13 @@ from trnrt.serve.parsers import serving_names
 
 FIX = Path(__file__).parent / "fixtures"
 QWEN, GLM, DEEPSEEK = "Qwen3_5ForConditionalGeneration", "GlmMoeDsaForCausalLM", "DeepseekV41ForCausalLM"
+ERGO = "ErgoForCausalLM"
 TEMPLATES = {
     None: "GLM-5.3-Flash-chat_template.jinja",
     QWEN: "Qwen3.8-27B-chat_template.jinja",
     GLM: "GLM-5.3-chat_template.jinja",
     DEEPSEEK: "DeepSeek-V4.1-Flash-chat_template.jinja",
+    ERGO: "Ergo-chat_template.jinja",
 }
 # the template's own tags, which the stand-in tokenizer must keep whole
 ROLE_TAGS = {
@@ -34,6 +36,8 @@ ROLE_TAGS = {
     QWEN: ["<|im_start|>", "<|im_end|>"],
     GLM: ["[gMASK]", "<sop>", "<|system|>", "<|user|>", "<|assistant|>", "<|observation|>"],
     DEEPSEEK: ["<｜begin▁of▁sentence｜>", "<｜System｜>", "<｜User｜>", "<｜Assistant｜>", "<｜end▁of▁sentence｜>"],
+    # Ergo's turn tags and its reasoning and call tags (kept by the decode, as models/ergo.py load_tokenizer marks them)
+    ERGO: ["<ctrl0>", "<ctrl100>", "<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>"],
 }
 THINK = ["<think>", "</think>"]
 TOOLS = [
@@ -70,8 +74,17 @@ TURNS = {
         '<｜DSML｜ parameter name="city" string="true">Paris</｜DSML｜ parameter>\n',
         '<｜DSML｜ parameter name="days" string="false">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>',
     ],
+    ERGO: [
+        "Need the weather.",
+        "<ctrl2>",
+        "Let me check.",
+        "<ctrl3>",
+        '{"name":"get_weather",',
+        '"arguments":{"city":"Paris","days":3}}',
+        "<ctrl4>",
+    ],
 }
-CONTENT = {QWEN: "Let me check.", GLM: "Let me check.", DEEPSEEK: "Let me check."}
+CONTENT = {QWEN: "Let me check.", GLM: "Let me check.", DEEPSEEK: "Let me check.", ERGO: "Let me check."}
 
 
 def _engine(arch: str | None, pieces: list[str] | None = None, tags: list[str] | None = None) -> ScriptedEngine:
@@ -126,6 +139,7 @@ def _chat(client, **extra):
         (QWEN, ("qwen3", "qwen3_coder", "qwen")),
         ("Qwen3_5ForCausalLM", ("qwen3", "qwen3_coder", "qwen")),
         (DEEPSEEK, ("deepseek_v41", "deepseek_v41", "deepseek")),
+        (ERGO, ("ergo", "ergo", "ergo")),
     ],
 )
 def test_the_family_names_its_parsers_and_default_served_name(arch, names):
@@ -139,7 +153,7 @@ def test_importing_the_serve_layer_loads_no_family_module():
     code = (
         "import sys, trnrt.serve.api, trnrt.serve.native, trnrt.serve.parsers;"
         "bad = [m for m in sys.modules if m.startswith('trnrt.models.') and m.rsplit('.', 1)[-1] in "
-        "('qwen3_5', 'glm_moe_dsa', 'deepseek_v41')];"
+        "('qwen3_5', 'glm_moe_dsa', 'deepseek_v41', 'ergo')];"
         "assert not bad, bad"
     )
     subprocess.run([sys.executable, "-I", "-c", code], check=True, cwd=Path(__file__).parent.parent)
@@ -152,6 +166,7 @@ def test_importing_the_serve_layer_loads_no_family_module():
         (GLM, "glm45", "glm47"),
         (QWEN, "qwen3", "qwen3_coder"),
         (DEEPSEEK, "deepseek_v41", "deepseek_v41"),
+        (ERGO, "ergo", "ergo"),
     ],
 )
 def test_model_info_reports_the_familys_parsers(serve, arch, reasoning, tools):
@@ -161,7 +176,7 @@ def test_model_info_reports_the_familys_parsers(serve, arch, reasoning, tools):
         assert (info["reasoning_parser"], info["tool_call_parser"]) == (reasoning, tools)
 
 
-@pytest.mark.parametrize("arch", [QWEN, GLM, DEEPSEEK])
+@pytest.mark.parametrize("arch", [QWEN, GLM, DEEPSEEK, ERGO])
 def test_a_thinking_turn_with_a_call_is_parsed_by_the_familys_parsers(serve, arch):
     client, _ = serve(arch, TURNS[arch])
     msg = _chat(client).json()["choices"][0]["message"]
@@ -173,7 +188,7 @@ def test_a_thinking_turn_with_a_call_is_parsed_by_the_familys_parsers(serve, arc
     assert _chat(client).json()["choices"][0]["finish_reason"] == "tool_calls"
 
 
-@pytest.mark.parametrize("arch", [QWEN, GLM, DEEPSEEK])
+@pytest.mark.parametrize("arch", [QWEN, GLM, DEEPSEEK, ERGO])
 def test_a_streamed_turn_matches_the_full_parse(serve, arch):
     client, _ = serve(arch, TURNS[arch])
     full = _chat(client).json()["choices"][0]["message"]
@@ -202,6 +217,23 @@ def test_qwen_with_thinking_off_starts_in_the_answer(serve):
     assert msg["tool_calls"][0]["function"]["name"] == "get_weather"
     prompt = eng.tokenizer.decode(eng.added[-1].prompt_ids)
     assert prompt.endswith("<think></think>"), prompt
+
+
+def test_ergo_opens_its_reasoning_block_in_the_prompt_and_closes_it_with_thinking_off(serve):
+    """Ergo's template ends the prompt with `Assistant<ctrl0><ctrl1>` (the output starts inside the reasoning block), or
+    with `<ctrl2>` after it when enable_thinking is false (the output is the answer). It reads no reasoning_effort: one is
+    refused with a 400 that says so."""
+    client, eng = serve(ERGO, TURNS[ERGO])
+    assert _chat(client).json()["choices"][0]["message"]["reasoning_content"] == "Need the weather."
+    assert eng.tokenizer.decode(eng.added[-1].prompt_ids).endswith(
+        "<ctrl0><ctrl1>"
+    )  # (the stand-in has no "Assistant")
+    client, eng = serve(ERGO, ["Paris is ", "sunny."])
+    msg = _chat(client, chat_template_kwargs={"enable_thinking": False}).json()["choices"][0]["message"]
+    assert "reasoning_content" not in msg and msg["content"] == "Paris is sunny."
+    assert eng.tokenizer.decode(eng.added[-1].prompt_ids).endswith("<ctrl1><ctrl2>")
+    r = _chat(client, reasoning_effort="low")
+    assert r.status_code == 400 and "does not use reasoning_effort" in r.json()["detail"]
 
 
 def test_deepseek_chat_mode_starts_in_the_answer(serve):
@@ -299,6 +331,7 @@ def cli(monkeypatch):
         (GLM, [], "glm"),
         (QWEN, [], "qwen"),
         (DEEPSEEK, [], "deepseek"),
+        (ERGO, [], "ergo"),
         (QWEN, ["--served-model-name", "mine"], "mine"),
         (None, ["--served-model-name", "mine"], "mine"),
         (

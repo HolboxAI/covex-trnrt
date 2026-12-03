@@ -71,7 +71,7 @@ from . import benchmark_mode
 from .dashboard import PAGE as DASHBOARD_PAGE
 from .parsers import (
     DEFAULT_REASONING_PARSER,
-    THINK_CLOSE,
+    REASONING_PARSERS,
     THINK_OPEN,
     StreamParser,
     chat_finish_reason,
@@ -1648,17 +1648,19 @@ def chat_prompt(
     else:
         ids = _template_ids(tok, messages, kwargs)
     # With thinking on, the template opens the reasoning block in the prompt and the output starts inside it; with
-    # thinking off it closes the block there, and the output starts with the answer.
+    # thinking off it closes the block there, and the output starts with the answer. The block's start tag is the served
+    # family's (`<think>` but for Amazon Ergo's `<ctrl1>`).
+    start = REASONING_PARSERS[formats[0]].start if formats else THINK_OPEN
     tail = tok.decode(ids[-4:]).rstrip()
-    if thinking is not None and thinking != tail.endswith(THINK_OPEN):
+    if thinking is not None and thinking != tail.endswith(start):
         raise _bad(
             f"this model's chat template has no enable_thinking: thinking is always "
-            f'{"on" if tail.endswith(THINK_OPEN) else "off"}. For less reasoning send reasoning_effort "low"'
+            f'{"on" if tail.endswith(start) else "off"}. For less reasoning send reasoning_effort "low"'
         )
     # parallel_tool_calls=False keeps only the first call.
     parse = {
         "tools": bool(tools),
-        "thinking_open": tail.endswith(THINK_OPEN),
+        "thinking_open": tail.endswith(start),
         "tool_defs": tools,
         "parallel_tool_calls": parallel,
     }
@@ -1909,14 +1911,15 @@ class Run:
     def reasoning_tokens(self, i: int) -> int | None:
         """The output tokens choice i spent reasoning: those before its first `</think>` (between `<think>` and it
         when the prompt did not open the block), counted on its ids; None if the tokenizer has no single id for the
-        tags."""
-        close = _tag_id(self.tok, THINK_CLOSE)
+        tags. The tags are the served family's reasoning format's (Amazon Ergo's `<ctrl1>` / `<ctrl2>`)."""
+        fmt = REASONING_PARSERS[(self.parse or {}).get("reasoning", DEFAULT_REASONING_PARSER)]
+        close = _tag_id(self.tok, fmt.end)
         ids = self.ids[i]
         if close is None:
             return None
         start = 0
         if not (self.parse or {}).get("thinking_open"):
-            opening = _tag_id(self.tok, THINK_OPEN)
+            opening = _tag_id(self.tok, fmt.start)
             if opening is None or opening not in ids:
                 return 0
             start = ids.index(opening) + 1

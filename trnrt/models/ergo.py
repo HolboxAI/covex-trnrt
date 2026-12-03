@@ -579,6 +579,48 @@ def load_model(path: str, cfg: ErgoConfig, dtype: torch.dtype, device: torch.dev
     return model.eval()
 
 
+# The reasoning and tool-call delimiters (serve/parsers.py ERGO_*). They are special tokens in the release's
+# tokenizer.json, which a skip_special_tokens decode drops; marked non-special, the server's decode keeps them for the
+# parsers, as GLM's added tags are kept.
+PARSED_TAGS = ("<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>")
+# ErgoTokenizer's defaults (transformers 5.25.1 tokenization_ergo.py), for a checkpoint without tokenizer_config.json
+# (the MXFP4 repo has none)
+TOKENIZER_DEFAULTS = {"bos_token": "<bos>", "eos_token": "<ctrl100>", "unk_token": "<unk>", "pad_token": "<pad>"}
+
+
+def load_tokenizer(path: str):
+    """The release's tokenizer without transformers' ErgoTokenizer class (5.25 and later): tokenizer.json as a fast
+    tokenizer (a byte-fallback BPE with its own normalizer and decoder, no post-processor: no BOS is added), the special
+    tokens of tokenizer_config.json or ErgoTokenizer's defaults, the chat template from chat_template.jinja, and
+    PARSED_TAGS non-special. Encoding is unchanged: added tokens are matched whole whether special or not."""
+    import json
+    import os
+
+    from tokenizers import Tokenizer
+    from transformers import PreTrainedTokenizerFast
+
+    with open(os.path.join(path, "tokenizer.json"), encoding="utf-8") as f:
+        spec = json.load(f)
+    for t in spec.get("added_tokens") or ():
+        if t.get("content") in PARSED_TAGS:
+            t["special"] = False
+    tc: dict = {}
+    if os.path.exists(os.path.join(path, "tokenizer_config.json")):
+        with open(os.path.join(path, "tokenizer_config.json"), encoding="utf-8") as f:
+            tc = json.load(f)
+    kw = {k: tc.get(k, v) for k, v in TOKENIZER_DEFAULTS.items()}
+    tok = PreTrainedTokenizerFast(tokenizer_object=Tokenizer.from_str(json.dumps(spec)),
+                                  clean_up_tokenization_spaces=False, model_max_length=tc.get("model_max_length", 1 << 20),
+                                  **kw)
+    tmpl = os.path.join(path, "chat_template.jinja")
+    if os.path.exists(tmpl):
+        with open(tmpl, encoding="utf-8") as f:
+            tok.chat_template = f.read()
+    elif tc.get("chat_template"):
+        tok.chat_template = tc["chat_template"]
+    return tok
+
+
 def rank_weight_bytes(cfg: ErgoConfig, tp: int, dtype: torch.dtype = torch.bfloat16, keep_fp8: bool = True) -> int:
     """Bytes of one rank's weights at tensor / expert parallelism tp, from the config alone (the HBM plan)."""
     H, d, V = cfg.hidden_size, cfg.head_dim, cfg.vocab_size
