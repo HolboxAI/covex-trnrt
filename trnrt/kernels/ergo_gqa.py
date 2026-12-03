@@ -412,20 +412,34 @@ def _diag_causal_mask(block: int = KV_BLOCK, device: torch.device | None = None)
     )
 
 
+def _anti_causal_mask(block: int = KV_BLOCK, device: torch.device | None = None) -> torch.Tensor:
+    """[block, block] FP32 additive mask for the window boundary block: -1e9 at and below the diagonal."""
+    i = torch.arange(block, device=device)
+    j = torch.arange(block, device=device)
+    return torch.where(
+        j[None, :] <= i[:, None],
+        torch.full((block, block), -1e9, dtype=torch.float32, device=device),
+        torch.zeros((block, block), dtype=torch.float32, device=device),
+    )
+
+
 if nki is not None:
 
     @nki.jit
-    def ergo_gqa_prefill_global_kernel(
+    def ergo_gqa_prefill_kernel(
         q_in,  # bf16 [128, S] (one Q head, S queries; S % 128 == 0)
         k_in,  # bf16 [128, S] (one KV head, S keys)
         v_in,  # bf16 [128, S] (one KV head, S values)
-        diag_mask_f32,  # float32 [128, 128] causal mask for the diagonal block
+        causal_mask_f32,  # float32 [128, 128] causal mask for the diagonal block
+        anti_causal_mask_f32,  # float32 [128, 128] mask for the window boundary block
         scale_f32: float,
+        window: int,
+        is_local: bool,
     ):
-        """Chunked causal prefill for one TP=64 Ergo rank (global NoPE layers), S >= 128.
+        """Chunked prefill for one TP=64 Ergo rank (S >= 128, S % 128 == 0), global or local.
 
-        Queries are processed in 128-token blocks; each block streams over its causal KV prefix with
-        online softmax (flash-attention style), so no [S, S] score matrix is ever materialized.
+        Queries are processed in 128-token blocks; each block streams over its causal (or windowed)
+        KV prefix with online softmax (flash-attention style), so no [S, S] score matrix is materialized.
         """
         S = q_in.shape[1]
         n_blk = S // KV_BLOCK
@@ -455,7 +469,8 @@ if nki is not None:
         acc_scaled = nl.ndarray((KV_BLOCK, HEAD_DIM), dtype=nl.float32, buffer=nl.sbuf)
         inv_l = nl.ndarray((KV_BLOCK, 1), dtype=nl.float32, buffer=nl.sbuf)
         out_bf = nl.ndarray((KV_BLOCK, HEAD_DIM), dtype=nl.bfloat16, buffer=nl.sbuf)
-        diag_sb = nl.ndarray((KV_BLOCK, KV_BLOCK), dtype=nl.float32, buffer=nl.sbuf)
+        causal_sb = nl.ndarray((KV_BLOCK, KV_BLOCK), dtype=nl.float32, buffer=nl.sbuf)
+        anti_sb = nl.ndarray((KV_BLOCK, KV_BLOCK), dtype=nl.float32, buffer=nl.sbuf)
 
         for qb in range(n_blk):
             nisa.dma_copy(dst=q_sb, src=q_in[:, qb * KV_BLOCK : (qb + 1) * KV_BLOCK])
@@ -463,15 +478,19 @@ if nki is not None:
             nisa.memset(dst=l_sb, value=0.0)
             nisa.memset(dst=acc_sb, value=0.0)
 
-            for kb in range(qb + 1):
+            start = 0 if not is_local else max(0, qb - window // KV_BLOCK)
+            for kb in range(start, qb + 1):
                 nisa.dma_copy(dst=k_sb, src=k_in[:, kb * KV_BLOCK : (kb + 1) * KV_BLOCK])
                 nisa.dma_copy(dst=v_sb, src=v_in[kb * KV_BLOCK : (kb + 1) * KV_BLOCK, :])
 
                 nisa.nc_matmul(dst=sc_p, stationary=q_sb, moving=k_sb, accumulate=False)
                 nisa.tensor_scalar(dst=sc_sb, data=sc_p, op0=nl.multiply, operand0=float(scale_f32))
                 if kb == qb:
-                    nisa.dma_copy(dst=diag_sb, src=diag_mask_f32)
-                    nisa.tensor_tensor(dst=sc_sb, data1=sc_sb, data2=diag_sb, op=nl.add)
+                    nisa.dma_copy(dst=causal_sb, src=causal_mask_f32)
+                    nisa.tensor_tensor(dst=sc_sb, data1=sc_sb, data2=causal_sb, op=nl.add)
+                elif is_local and kb == qb - window // KV_BLOCK:
+                    nisa.dma_copy(dst=anti_sb, src=anti_causal_mask_f32)
+                    nisa.tensor_tensor(dst=sc_sb, data1=sc_sb, data2=anti_sb, op=nl.add)
 
                 nisa.tensor_reduce(dst=blk_max, op=nl.max, data=sc_sb, axis=1)
                 nisa.tensor_tensor(dst=new_max, data1=m_sb, data2=blk_max, op=nl.maximum)
@@ -502,7 +521,7 @@ if nki is not None:
         return out
 
 else:
-    ergo_gqa_prefill_global_kernel = None
+    ergo_gqa_prefill_kernel = None
 
 
 def run_ergo_gqa_prefill(
@@ -520,39 +539,43 @@ def run_ergo_gqa_prefill(
     scaling: float | None = None,
     simulate: bool = False,
 ) -> torch.Tensor:
-    """Run prefill attention for one TP=64 Ergo rank. Global (NoPE) layers use the chunked NKI
-    kernel for S >= 128; local layers and short sequences fall back to the exact torch reference."""
+    """Run prefill attention for one TP=64 Ergo rank (S >= 128, S % 128 == 0) via the chunked NKI kernel."""
     if nki is None:
         raise RuntimeError("nki package is required for run_ergo_gqa_prefill; refusing silent fallback")
     seq = x_bf16.shape[0]
     scale = (HEAD_DIM**-0.5) if scaling is None else float(scaling)
-    if is_local or seq < KV_BLOCK or seq % KV_BLOCK != 0:
-        return ergo_gqa_rank_torch_ref(
-            x_bf16, wqkv, wo, q_norm_w, k_norm_w, cos, sin, is_local=is_local, window=window, eps=eps, scaling=scaling
-        )
+    if seq < KV_BLOCK or seq % KV_BLOCK != 0 or window % KV_BLOCK != 0:
+        raise ValueError(f"prefill needs seq and window multiples of {KV_BLOCK}, got seq={seq} window={window}")
 
     qkv = F.linear(x_bf16.to(torch.bfloat16), wqkv)
     q, k, v = qkv.split((HEAD_DIM, HEAD_DIM, HEAD_DIM), dim=-1)
     q = F.rms_norm(q.view(1, seq, 1, HEAD_DIM), (HEAD_DIM,), q_norm_w.float(), eps).to(torch.bfloat16)
     k = F.rms_norm(k.view(1, seq, 1, HEAD_DIM), (HEAD_DIM,), k_norm_w.float(), eps).to(torch.bfloat16)
     v = v.view(seq, HEAD_DIM)
+    if is_local and cos is not None and sin is not None:
+        q = apply_gptj_rope(q, cos[None, :, :], sin[None, :, :])
+        k = apply_gptj_rope(k, cos[None, :, :], sin[None, :, :])
 
     q_in = q.view(seq, HEAD_DIM).t().contiguous()  # [128, S]
     k_in = k.view(seq, HEAD_DIM).t().contiguous()
     v_in = v.contiguous()  # [S, 128]: V stays [position, dim] for probs @ V
-    diag_mask = _diag_causal_mask(KV_BLOCK, device=x_bf16.device)
+    causal_mask = _diag_causal_mask(KV_BLOCK, device=x_bf16.device)
+    anti_mask = _anti_causal_mask(KV_BLOCK, device=x_bf16.device)
 
     if simulate:
         import ml_dtypes
 
-        ctx_np = nki.simulate(ergo_gqa_prefill_global_kernel)(
+        ctx_np = nki.simulate(ergo_gqa_prefill_kernel)(
             q_in.detach().float().numpy().astype(ml_dtypes.bfloat16),
             k_in.detach().float().numpy().astype(ml_dtypes.bfloat16),
             v_in.detach().float().numpy().astype(ml_dtypes.bfloat16),
-            diag_mask.detach().numpy(),
+            causal_mask.detach().numpy(),
+            anti_mask.detach().numpy(),
             scale,
+            int(window),
+            bool(is_local),
         )
         ctx = torch.from_numpy(ctx_np.astype(np.float32)).to(dtype=torch.bfloat16, device=x_bf16.device)
     else:
-        ctx = ergo_gqa_prefill_global_kernel(q_in, k_in, v_in, diag_mask, scale)
+        ctx = ergo_gqa_prefill_kernel(q_in, k_in, v_in, causal_mask, anti_mask, scale, int(window), bool(is_local))
     return F.linear(ctx.view(seq, HEAD_DIM), wo)
