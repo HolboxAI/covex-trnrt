@@ -466,7 +466,7 @@ if nki is not None:
 
             for kb in range(qb + 1):
                 nisa.dma_copy(dst=k_sb, src=k_in[:, kb * KV_BLOCK : (kb + 1) * KV_BLOCK])
-                nisa.dma_copy(dst=v_sb, src=v_in[:, kb * KV_BLOCK : (kb + 1) * KV_BLOCK])
+                nisa.dma_copy(dst=v_sb, src=v_in[kb * KV_BLOCK : (kb + 1) * KV_BLOCK, :])
 
                 nisa.nc_matmul(dst=sc_p, stationary=q_sb, moving=k_sb, accumulate=False)
                 nisa.tensor_scalar(dst=sc_sb, data=sc_p, op0=nl.multiply, operand0=float(scale_f32))
@@ -539,7 +539,7 @@ def run_ergo_gqa_prefill(
 
     q_in = q.view(seq, HEAD_DIM).t().contiguous()  # [128, S]
     k_in = k.view(seq, HEAD_DIM).t().contiguous()
-    v_in = v.t().contiguous()
+    v_in = v.contiguous()  # [S, 128]: V stays [position, dim] for probs @ V
     diag_mask = _diag_causal_mask(KV_BLOCK, device=x_bf16.device)
 
     if simulate:
