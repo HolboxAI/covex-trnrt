@@ -1,27 +1,39 @@
-"""Reasoning and tool-call parsing for GLM-5.3-Flash chat completions.
+"""Reasoning and tool-call parsing for chat completions: GLM (the default), Qwen3.5-family and DeepSeek-V4.1 output.
 
-GLM-5.3-Flash writes its reasoning as `<think> ... </think>` ahead of the answer, and its tool calls as
-`<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>...</tool_call>` with no newlines between the tags
-(the GLM-4.7 / GLM-5 layout). With thinking on, the chat template opens `<think>` in the PROMPT, so the output starts
-inside the reasoning block (`thinking_open`); with thinking off it closes the block in the prompt, and the output starts
-with the answer.
+Every format writes its reasoning as `<think> ... </think>` ahead of the answer. With thinking on, the chat template
+opens `<think>` in the PROMPT, so the output starts inside the reasoning block (`thinking_open`); with thinking off it
+closes the block in the prompt, and the output starts with the answer. Reasoning formats (REASONING_PARSERS) differ in
+what else ends or reopens the block and in whether the text is kept verbatim. Tool-call formats (TOOL_PARSERS):
+- `glm47` / `glm45` (the default): `<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>...</tool_call>`
+  with no newlines between the tags (the GLM-4.7 / GLM-5 layout);
+- `qwen3_coder`: `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`, the layout of
+  the Qwen3.5 family's chat template;
+- `deepseek_v41`: DeepSeek-V4.1's DSML block, `<｜DSML｜ calls>` around `<｜DSML｜ invoke name="NAME">` calls with
+  `<｜DSML｜ parameter name="KEY" string="true|false">VALUE</｜DSML｜ parameter>` arguments.
 
-The streaming parser is one state machine over the detokenized text. It holds back any suffix that could still become
-a tag, so a tag is never streamed as content or reasoning. A tool call is announced (index, id, name) once its name is
+The streaming parser is one state machine over the detokenized text. It holds back any suffix that could still become a
+tag, so a tag is never streamed as content or reasoning. A tool call is announced (index, id, name) once its name is
 complete, and its arguments then stream as JSON deltas that only ever extend what was sent. The non-streaming parse
 runs the same machine over the whole text, so both paths return the same calls.
 
 Portions adapted from vLLM v0.30.0 (commit ced6857afa0ea7b2e3f0846a62e1394e90f15607: vllm/parser/glm47_moe.py,
-vllm/parser/engine/parser_engine.py, vllm/tool_parsers/utils.py),
-Copyright contributors to the vLLM project, Apache License 2.0; see THIRD_PARTY_NOTICES.md.
+vllm/parser/qwen3.py, vllm/parser/engine/parser_engine.py, vllm/tool_parsers/utils.py),
+Copyright contributors to the vLLM project, Apache License 2.0; see THIRD_PARTY_NOTICES.md. The DSML format follows
+DeepSeek's released encoding/encoding.py (parse_message_from_completion_text, parse_tool_calls) of
+deepseek-ai/DeepSeek-V4.1-Flash at revision 2cba9e42aa026125f3ed06c6d98c1db82f7ca027 (MIT), read, not copied.
 Details, each with its reason:
 - Whether the output starts inside a reasoning block is read from the rendered prompt, not from an `enable_thinking`
   default. The two agree whenever the model follows its chat template, and this way a request that turns thinking off
   through chat_template_kwargs needs no special case.
-- A tool block that yields no call (no function name, or a name the request did not offer) is returned verbatim as
-  content instead of being dropped, so the client sees what the model wrote.
+- A tool block that yields no call (no function name, or for GLM a name the request did not offer) is returned
+  verbatim as content instead of being dropped, so the client sees what the model wrote.
 - A call cut off by max_tokens keeps its partial last argument in both paths.
+- DeepSeek-V4.1's reasoning and answer are kept exactly as written (ReasoningFormat.verbatim): its template writes both
+  back unchanged, so a client's next turn renders the very tokens the model generated.
 """
+
+# DeepSeek-V4.1's tags use the fullwidth vertical line (U+FF5C), as its tokenizer does
+# ruff: noqa: RUF001, RUF002, RUF003
 
 from __future__ import annotations
 
@@ -47,9 +59,32 @@ ARG_VALUE_OPEN, ARG_VALUE_CLOSE = "<arg_value>", "</arg_value>"
 _ARG_RE = re.compile(r"<arg_key>(?P<key>.*?)</arg_key>\s*<arg_value>(?P<value>.*?)</arg_value>", re.DOTALL)
 _PARTIAL_ARG_RE = re.compile(r"<arg_key>(?P<key>.*?)</arg_key>\s*<arg_value>(?P<value>.*)$", re.DOTALL)
 
-# Inside reasoning: the end tag ends it; a repeated start tag is absorbed; a tool call opener also ends it, without the
-# end tag.
-_THINK_TAGS = (THINK_CLOSE, THINK_OPEN, TOOL_OPEN)
+# Qwen3.5-family XML calls: `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`. The
+# Qwen3.8-27B template writes a newline after each tag
+# (https://huggingface.co/Qwen/Qwen3.8-27B/blob/1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0/chat_template.jinja), other
+# templates of this layout none; strings are written raw and other values as JSON. Tag spellings and the value patterns
+# follow vLLM's vllm/parser/qwen3.py. `<think>` and `<tool_call>` are added tokens with special=false, so the
+# server's skip_special_tokens decode keeps them.
+FUNC_OPEN, FUNC_CLOSE = "<function=", "</function>"
+PARAM_OPEN, PARAM_CLOSE = "<parameter=", "</parameter>"
+_PARAM_RE = re.compile(r"<\s*parameter\s*=\s*([^>]*)>(.*?)(?:<\s*/\s*parameter\s*>|(?=<\s*parameter\s*=))", re.DOTALL)
+_PARTIAL_PARAM_RE = re.compile(r"<\s*parameter\s*=\s*([^>]+)>(.*)$", re.DOTALL)
+
+# DeepSeek-V4.1 ends an answer with `\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="NAME">\n<｜DSML｜ parameter
+# name="KEY" string="true">VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>`: VALUE is raw text when
+# string="true" and JSON otherwise. Reference: encoding/encoding.py (parse_message_from_completion_text,
+# parse_tool_calls) of deepseek-ai/DeepSeek-V4.1-Flash at revision 2cba9e42aa026125f3ed06c6d98c1db82f7ca027 (MIT,
+# https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/2cba9e42aa026125f3ed06c6d98c1db82f7ca027/encoding/encoding.py),
+# which the repository's chat_template.jinja reproduces. V4.1 puts a space after `｜DSML｜` in every tag, which V4's
+# `<｜DSML｜tool_calls>` does not. `｜DSML｜`, `<think>` and `</think>` are added tokens with special=false, so the
+# server's skip_special_tokens decode keeps them.
+DSML = "｜DSML｜"
+DSML_CALLS_OPEN, DSML_CALLS_CLOSE = f"<{DSML} calls>", f"</{DSML} calls>"
+DSML_INVOKE_OPEN, DSML_INVOKE_CLOSE = f"<{DSML} invoke", f"</{DSML} invoke>"
+DSML_PARAM_OPEN, DSML_PARAM_CLOSE = f"<{DSML} parameter", f"</{DSML} parameter>"
+_DSML_NAME_RE = re.compile(r'\s*name="(.*?)">', re.DOTALL)
+_DSML_PARAM_RE = re.compile(r' name="(.*?)" string="(true|false)">', re.DOTALL)
+
 # Every tag that can appear inside a tool block, held back when the text so far ends with part of one.
 _BLOCK_TAGS = (TOOL_CLOSE, ARG_KEY_OPEN, ARG_KEY_CLOSE, ARG_VALUE_OPEN, ARG_VALUE_CLOSE)
 
@@ -223,6 +258,189 @@ def _arguments(args: str, complete: bool, props: dict) -> str:
     if m and m.group("key").strip():
         items.append((m.group("key").strip(), m.group("value"), False))
     return _args_json(items, complete, props)
+
+
+# ---------------------------------------------------------------------------------------
+# Reasoning and tool-call formats
+# ---------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ReasoningFormat:
+    start: str
+    end: str
+    # A tool-call opener that ends reasoning without the end tag.
+    tool_start: str | None = None
+    # A start tag in the answer opens another reasoning block.
+    reopen: bool = False
+    # Reasoning and answer exactly as written: no newline dropped after the end tag, none stripped from either.
+    verbatim: bool = False
+
+
+_GLM_REASONING = ReasoningFormat(THINK_OPEN, THINK_CLOSE, tool_start=TOOL_OPEN, reopen=True)
+REASONING_PARSERS: dict[str, ReasoningFormat] = {
+    # GLM-4.5 to GLM-5.3: the default
+    "glm45": _GLM_REASONING,
+    "glm47": _GLM_REASONING,
+    # Qwen3.5 family: a start tag in the answer is text
+    "qwen3": ReasoningFormat(THINK_OPEN, THINK_CLOSE, tool_start=TOOL_OPEN),
+    # DeepSeek-V4.1: the template opens the block in the prompt in thinking mode (`<｜Assistant｜><think>`) and closes
+    # it in chat mode; reasoning ends only at `</think>` (encoding.py parse_message_from_completion_text)
+    "deepseek_v41": ReasoningFormat(THINK_OPEN, THINK_CLOSE, verbatim=True),
+}
+
+
+@dataclass
+class _View:
+    """One call found in a tool block so far."""
+
+    name: str | None  # None while the name is still being written; "" when there is none
+    args: str = ""  # raw argument text
+    closed: bool = False  # the call's own end was seen
+
+
+class _ToolFormat:
+    opener: str
+    closer: str
+    tags: tuple[str, ...]  # every tag that can appear in a block, held back when split
+    strip_content: bool = True  # content is stripped when calls were made
+    # What the model writes before the opener as part of the block, not of the answer (DeepSeek-V4.1's blank line):
+    # cut from the content ahead of the opener, and held back while it could still precede one
+    lead: str = ""
+
+    def scan(self, body: str, done: bool) -> list[_View]:
+        raise NotImplementedError
+
+    def arguments(self, view: _View, complete: bool, props: dict) -> str:
+        raise NotImplementedError
+
+
+class _GlmFormat(_ToolFormat):
+    """GLM's `<arg_key>` / `<arg_value>` pairs. StreamParser reads them with its own incremental scan (_block), not
+    scan() and arguments(); this class carries the tags the state machine needs."""
+
+    opener, closer, tags = TOOL_OPEN, TOOL_CLOSE, _BLOCK_TAGS
+
+
+class _XmlFormat(_ToolFormat):
+    """`<function=NAME>` calls with `<parameter=KEY>VALUE</parameter>` arguments inside a `<tool_call>` block (vLLM
+    qwen3.py). Each value loses one wrapping newline at each end, the layout of templates that put a newline after
+    every tag (qwen3.py `_trim_wrapping_newlines`); values are typed by the tool's schema."""
+
+    opener, closer = TOOL_OPEN, TOOL_CLOSE
+    tags = (TOOL_CLOSE, FUNC_OPEN, FUNC_CLOSE, PARAM_OPEN, PARAM_CLOSE)
+
+    def scan(self, body, done):
+        views, pos = [], 0
+        while (i := body.find(FUNC_OPEN, pos)) >= 0:
+            j = body.find(">", i)
+            if j < 0:
+                views.append(_View(None if not done else ""))
+                break
+            name = body[i + len(FUNC_OPEN) : j].strip()
+            k = body.find(FUNC_CLOSE, j)
+            if k < 0:
+                views.append(_View(name, body[j + 1 :], False))
+                break
+            views.append(_View(name, body[j + 1 : k], True))
+            pos = k + len(FUNC_CLOSE)
+        return views
+
+    @staticmethod
+    def _trim(value: str) -> str:
+        return value.removeprefix("\n").removesuffix("\n")
+
+    def arguments(self, view, complete, props):
+        items = [(m.group(1).strip(), self._trim(m.group(2)), True) for m in _PARAM_RE.finditer(view.args)]
+        m = _PARTIAL_PARAM_RE.search(_PARAM_RE.sub("", view.args))
+        if m and m.group(1).strip():
+            items.append((m.group(1).strip(), self._trim(m.group(2)), False))
+        return _args_json(items, complete, props)
+
+
+class _DsmlFormat(_ToolFormat):
+    """DeepSeek-V4.1's DSML calls (see DSML above). Each `string` flag types its value, as in the reference parser
+    (decode_dsml_to_arguments), not the tool's schema: "true" is the raw text, "false" JSON (kept as a string when it
+    does not parse). So the arguments a client sends back render to the parameters the model wrote, flag and text, and
+    the values are never trimmed. The content keeps its whitespace, less the blank line that leads the block."""
+
+    opener, closer, lead = DSML_CALLS_OPEN, DSML_CALLS_CLOSE, "\n\n"
+    tags = (DSML_CALLS_CLOSE, DSML_INVOKE_OPEN, DSML_INVOKE_CLOSE, DSML_PARAM_OPEN, DSML_PARAM_CLOSE)
+    strip_content = False
+
+    def scan(self, body, done):
+        views, pos = [], 0
+        while (i := body.find(DSML_INVOKE_OPEN, pos)) >= 0:
+            m = _DSML_NAME_RE.match(body, i + len(DSML_INVOKE_OPEN))
+            if m is None:
+                views.append(_View(None if not done else ""))
+                break
+            k = body.find(DSML_INVOKE_CLOSE, m.end())
+            if k < 0:
+                views.append(_View(m.group(1), body[m.end() :], False))
+                break
+            views.append(_View(m.group(1), body[m.end() : k], True))
+            pos = k + len(DSML_INVOKE_CLOSE)
+        return views
+
+    @staticmethod
+    def _value(text: str, raw: bool) -> str:
+        if not raw:
+            try:
+                value = json.loads(text)
+            except ValueError:
+                value = text
+            if _finite(value):
+                return json.dumps(value, ensure_ascii=False)
+        return json.dumps(text, ensure_ascii=False)
+
+    def arguments(self, view, complete, props):  # noqa: ARG002  the flags type the values, not the schema
+        """As _args_json: closed values are final, an open string value streams, an open JSON value waits with its
+        key shown, the closing brace waits for the call to end."""
+        parts, pos, s = [], 0, view.args
+        while (i := s.find(DSML_PARAM_OPEN, pos)) >= 0:
+            m = _DSML_PARAM_RE.match(s, i + len(DSML_PARAM_OPEN))
+            if m is None:
+                break  # the header is still being written
+            key, raw = json.dumps(m.group(1), ensure_ascii=False) + ": ", m.group(2) == "true"
+            k = s.find(DSML_PARAM_CLOSE, m.end())
+            if k >= 0 or complete:  # closed, or cut off by the end of the output (its partial value kept)
+                parts.append(key + self._value(s[m.end() : k if k >= 0 else len(s)], raw))
+                pos = k + len(DSML_PARAM_CLOSE) if k >= 0 else len(s)
+                continue
+            parts.append(key + (json.dumps(s[m.end() :], ensure_ascii=False)[:-1] if raw else ""))
+            return "{" + ", ".join(parts)
+        if complete:
+            return "{" + ", ".join(parts) + "}"
+        return "{" + ", ".join(parts) if parts else ""
+
+
+_GLM, _XML, _DSML = _GlmFormat(), _XmlFormat(), _DsmlFormat()
+TOOL_PARSERS: dict[str, _ToolFormat] = {
+    "glm45": _GLM,
+    "glm47": _GLM,
+    "qwen3_coder": _XML,
+    "deepseek_v41": _DSML,
+}
+DEFAULT_REASONING_PARSER, DEFAULT_TOOL_PARSER = "glm45", "glm47"
+
+
+def serving_names(architecture: str | None) -> tuple[str, str, str]:
+    """(reasoning parser, tool-call parser, default --served-model-name) for a model of this architecture: those of its
+    family (models/families.py), GLM-5.3-Flash's when no family serves it. Imports no model code."""
+    from ..models import families
+
+    fam = families.family(architecture)
+    if fam is None:
+        return DEFAULT_REASONING_PARSER, DEFAULT_TOOL_PARSER, "glm"
+    return fam.reasoning_parser, fam.tool_call_parser, fam.served_model_name
+
+
+def _format(table: dict, name: str, what: str):
+    try:
+        return table[name]
+    except KeyError:
+        raise ValueError(f"unknown {what} parser {name!r}; have {', '.join(sorted(table))}") from None
 
 
 # ---------------------------------------------------------------------------------------
@@ -427,8 +645,20 @@ class _ArgState:
 
 
 @dataclass
+class _CallSlot:
+    """A call of a tool block of a format other than GLM's (_ToolFormat.scan)."""
+
+    index: int | None = None  # set once the call is announced
+    skip: bool = False  # the call has no name
+    muted: bool = False  # parallel_tool_calls=False: calls after the first are dropped
+    id: str = ""
+    name: str = ""
+    sent: str = ""  # arguments streamed so far
+
+
+@dataclass
 class _Slot:
-    """The call of the tool block being parsed."""
+    """The call of the GLM tool block being parsed."""
 
     index: int | None = None  # set once the call is announced
     skip: bool = False  # the block yields no call (no name, or a name the request did not offer)
@@ -443,7 +673,8 @@ class StreamParser:
 
     tools: parse tool calls (the request sent tools and tool_choice is not "none"); without it a tool block is
     content. thinking_open: the prompt ended inside a reasoning block. tool_defs: the request's OpenAI `tools`, used to
-    type arguments by their schema and to refuse names the request did not offer (None: any name)."""
+    type arguments by their schema and (GLM) to refuse names the request did not offer (None: any name).
+    reasoning, tool_parser: names in REASONING_PARSERS and TOOL_PARSERS, GLM's by default."""
 
     def __init__(
         self,
@@ -451,7 +682,11 @@ class StreamParser:
         thinking_open: bool = False,
         tool_defs: list | None = None,
         parallel_tool_calls: bool = True,
+        reasoning: str = DEFAULT_REASONING_PARSER,
+        tool_parser: str = DEFAULT_TOOL_PARSER,
     ):
+        self.rfmt: ReasoningFormat = _format(REASONING_PARSERS, reasoning, "reasoning")
+        self.tfmt: _ToolFormat = _format(TOOL_PARSERS, tool_parser, "tool-call")
         self.tools = bool(tools)
         self.tool_defs = tool_defs
         self.parallel = parallel_tool_calls
@@ -462,8 +697,14 @@ class StreamParser:
         self._closed = False  # a reasoning block ended, so a further end tag is a duplicate
         self._skip_nl = False  # drop the newlines that follow the end tag
         self._slot = _Slot()
+        self._slots: list[_CallSlot] = []  # the calls of the open tool block, of a format other than GLM's
+        self._lead_cut = ""  # the blank line cut before the open tool block, given back if the block holds no call
         self._close_from = 0  # where the open tool block's search for its end tag resumes
         self._calls = 0
+        # tags that end reasoning without its end tag
+        self._ends = (self.rfmt.tool_start,) if self.rfmt.tool_start else ()
+        if self.tools and self.rfmt.tool_start and self.tfmt.opener != self.rfmt.tool_start:
+            self._ends += (self.tfmt.opener,)
         if thinking_open:
             self._enter_think()
 
@@ -475,35 +716,36 @@ class StreamParser:
         self._buf += delta
         out: list[dict] = []
         while True:
-            st = self._state
+            st, r, f = self._state, self.rfmt, self.tfmt
             if st == "start":
                 s = self._buf.lstrip()
-                if s.startswith(THINK_OPEN):
-                    self._buf = s[len(THINK_OPEN) :]
+                if s.startswith(r.start):
+                    self._buf = s[len(r.start) :]
                     self._enter_think()
                     continue
-                if not final and THINK_OPEN.startswith(s):
+                if not final and r.start.startswith(s):
                     return _coalesce(out)  # might still become the start tag
                 self._state = "content"
                 continue
             if st == "think":
-                i, tag = _find(self._buf, _THINK_TAGS)
+                think_tags = (r.end, r.start, *self._ends)
+                i, tag = _find(self._buf, think_tags)
                 if tag is None:
-                    n = _safe_len(self._buf, _THINK_TAGS, final)
+                    n = _safe_len(self._buf, think_tags, final)
                     if n:
                         out.append({"reasoning_content": self._buf[:n]})
                         self._buf = self._buf[n:]
                     return _coalesce(out)
                 if i:
                     out.append({"reasoning_content": self._buf[:i]})
-                if tag == THINK_OPEN:  # a repeated start tag is absorbed
+                if tag == r.start:  # a repeated start tag is absorbed
                     self._buf = self._buf[i + len(tag) :]
                     continue
                 self._closed = True
                 self._state = "content"
-                if tag == THINK_CLOSE:
+                if tag == r.end:
                     self._buf = self._buf[i + len(tag) :]
-                    self._skip_nl = True
+                    self._skip_nl = not r.verbatim
                 else:  # the tool opener stays for the content state
                     self._buf = self._buf[i:]
                 continue
@@ -513,43 +755,49 @@ class StreamParser:
                     if not self._buf and not final:
                         return _coalesce(out)
                     self._skip_nl = False
-                tags = [THINK_OPEN]  # a later start tag opens another reasoning block
+                tags = []
+                if r.reopen:
+                    tags.append(r.start)  # a later start tag opens another reasoning block
                 if self.tools:
-                    tags.append(TOOL_OPEN)
+                    tags.append(f.opener)
                 if self._closed:
-                    tags.append(THINK_CLOSE)  # a duplicate end tag is dropped
+                    tags.append(r.end)  # a duplicate end tag is dropped
                 i, tag = _find(self._buf, tags)
                 if tag is None:
-                    n = _safe_len(self._buf, tags, final)
+                    held = [*tags, f.lead + f.opener] if self.tools and f.lead else tags
+                    n = _safe_len(self._buf, held, final)
                     if n:
                         out.append({"content": self._buf[:n]})
                         self._buf = self._buf[n:]
                     return _coalesce(out)
                 before, self._buf = self._buf[:i], self._buf[i + len(tag) :]
-                if tag == TOOL_OPEN:
-                    if before.strip():
+                if self.tools and tag == f.opener:
+                    self._lead_cut = ""
+                    if f.lead and before.endswith(f.lead):
+                        before, self._lead_cut = before[: -len(f.lead)], f.lead
+                    if before.strip() or (before and not f.strip_content):  # a verbatim format keeps even whitespace
                         out.append({"content": before})
-                    self._state, self._slot = "block", _Slot()
+                    self._state, self._slot, self._slots = "block", _Slot(), []
                     continue
                 if before:
                     out.append({"content": before})
-                if tag == THINK_OPEN:
+                if tag == r.start:
                     self._enter_think()
                 continue
             # otherwise the state is "block"
-            j = self._buf.find(TOOL_CLOSE, self._close_from)
+            j = self._buf.find(f.closer, self._close_from)
             if j < 0:
-                self._close_from = max(0, len(self._buf) - (len(TOOL_CLOSE) - 1))
+                self._close_from = max(0, len(self._buf) - (len(f.closer) - 1))
             if j >= 0 or final:
                 self._close_from = 0
                 body = self._buf[:j] if j >= 0 else self._buf
-                self._buf = self._buf[j + len(TOOL_CLOSE) :] if j >= 0 else ""
-                out += self._block(body, True, TOOL_CLOSE if j >= 0 else "")
+                self._buf = self._buf[j + len(f.closer) :] if j >= 0 else ""
+                out += self._block(body, True, f.closer if j >= 0 else "")
                 self._state = "content"
                 if not self._buf:
                     return _coalesce(out)
                 continue
-            out += self._block(self._buf[: _safe_len(self._buf, _BLOCK_TAGS, False)], False, "")
+            out += self._block(self._buf[: _safe_len(self._buf, f.tags, False)], False, "")
             return _coalesce(out)
 
     def _props(self, name: str) -> dict:
@@ -721,7 +969,56 @@ class StreamParser:
         return e
 
     def _block(self, body: str, done: bool, closer: str) -> list[dict]:
-        """The deltas of the current tool block so far. body: its text after `<tool_call>`; done: the block ended
+        """The deltas of the current tool block so far: GLM's incremental scan, or _calls_block for the other formats.
+        body: its text after the opener; done: the block ended (closer: its end tag, or "" when the output ended
+        inside it)."""
+        return self._glm_block(body, done, closer) if self.tfmt is _GLM else self._calls_block(body, done, closer)
+
+    def _calls_block(self, body: str, done: bool, closer: str) -> list[dict]:
+        """_block for a format that scan()s the whole body on every push: the calls it finds so far, each announced once
+        its name is complete, its arguments streamed as the part of their JSON not sent yet (never a retraction)."""
+        f = self.tfmt
+        out: list[dict] = []
+        for k, view in enumerate(f.scan(body, done)):
+            if k == len(self._slots):
+                self._slots.append(_CallSlot())
+            slot = self._slots[k]
+            if slot.skip:
+                continue
+            announce = slot.index is None
+            if announce:
+                if view.name is None:
+                    break  # the name is still being written
+                if not view.name:
+                    slot.skip = True
+                    continue
+                slot.index, self._calls = self._calls, self._calls + 1
+                slot.id, slot.name = "call_" + uuid.uuid4().hex[:24], view.name
+                slot.muted = not self.parallel and slot.index > 0
+            args = f.arguments(view, view.closed or done, self._props(slot.name))
+            diff = ""
+            if args.startswith(slot.sent):  # never retract what was streamed
+                diff, slot.sent = args[len(slot.sent) :], args
+            if slot.muted or not (announce or diff):
+                continue
+            call: dict[str, object] = {"index": slot.index, "function": {"arguments": diff}}
+            if announce:
+                call = {
+                    "index": slot.index,
+                    "id": slot.id,
+                    "type": "function",
+                    "function": {"name": slot.name, "arguments": diff},
+                }
+            out.append({"tool_calls": [call]})
+            self.saw_tool = True
+        if done:
+            if not any(s.index is not None for s in self._slots):  # returned verbatim, its leading blank line too
+                out.append({"content": self._lead_cut + f.opener + body + closer})
+            self._slots, self._lead_cut = [], ""
+        return out
+
+    def _glm_block(self, body: str, done: bool, closer: str) -> list[dict]:
+        """_block for GLM's tool block. body: its text after `<tool_call>`; done: the block ended
         (closer: its `</tool_call>`, or "" when the output ended inside it).
 
         body only grows between the pushes of one block, so the name, the pair scan and the rendered JSON resume
@@ -787,13 +1084,17 @@ def parse_full(
     thinking_open: bool = False,
     tool_defs: list | None = None,
     parallel_tool_calls: bool = True,
+    reasoning: str = DEFAULT_REASONING_PARSER,
+    tool_parser: str = DEFAULT_TOOL_PARSER,
 ) -> dict:
     """Non-streaming: split a whole completion into content, reasoning_content, tool_calls."""
-    p = StreamParser(tools, thinking_open, tool_defs, parallel_tool_calls)
+    p = StreamParser(tools, thinking_open, tool_defs, parallel_tool_calls, reasoning, tool_parser)
     deltas = p.push(text, final=True)
+    verbatim = p.rfmt.verbatim
     msg: dict = {"role": "assistant", "content": None}
     if p.reasoning_opened:
-        msg["reasoning_content"] = "".join(d.get("reasoning_content", "") for d in deltas).strip("\n")
+        thought = "".join(d.get("reasoning_content", "") for d in deltas)
+        msg["reasoning_content"] = thought if verbatim else thought.strip("\n")
     content = "".join(d.get("content", "") for d in deltas)
     by_index: dict[int, dict] = {}
     for d in deltas:
@@ -807,8 +1108,10 @@ def parse_full(
             by_index[c["index"]]["function"]["arguments"] += c["function"]["arguments"]
     calls = [by_index[i] for i in sorted(by_index)]
     if calls:
-        content = content.strip()  # content is stripped when calls were made
-    elif "reasoning_content" in msg:
+        # content is stripped when calls were made; a format that keeps it verbatim keeps even blank content, as
+        # DeepSeek's encoding.py does, and as the stream sends it
+        content = content.strip() if p.tfmt.strip_content else content
+    elif "reasoning_content" in msg and not verbatim:
         content = content.strip("\n")
     msg["content"] = content or None
     if calls:

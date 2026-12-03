@@ -1,0 +1,8 @@
+# Files whose bytes the tests pin (a hash, or "byte for byte" in THIRD_PARTY_NOTICES.md): no end-of-line conversion on checkout.
+tests/fixtures/DeepSeek-V4.1-Flash-chat_template.jinja -text
+tests/reference/deepseek_v41_encoding.py -text
+tests/reference/deepseek_v41/model.py -text
+tests/reference/deepseek_v41/engram.py -text
+tests/reference/deepseek_v41/LICENSE -text
+tests/fixtures/DeepSeek-V4.1-Flash-config.json -text
+tests/fixtures/DeepSeek-V4.1-Flash-inference-config.json -text

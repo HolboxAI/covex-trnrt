@@ -816,7 +816,11 @@ def cmd_engine(argv: list[str]) -> int:
     ap.add_argument("--core-base", type=int, default=0, help="the engine's first logical NeuronCore")
     ap.add_argument("--host", default="0.0.0.0")  # noqa: S104  an API server: reachable by design
     ap.add_argument("--port", type=int, default=8001)
-    ap.add_argument("--served-model-name", default="glm")
+    ap.add_argument(
+        "--served-model-name",
+        default=None,
+        help='the model name the API reports and accepts; default: the served family\'s ("glm" for GLM-5.3-Flash)',
+    )
     add_generation_config_arg(ap)
     add_compile_arg(ap)
     a = ap.parse_args(argv)
@@ -855,9 +859,13 @@ def cmd_engine(argv: list[str]) -> int:
     # The router keeps its connections to the engines alive and drops idle ones after 30 s: uvicorn closing them first
     # (its default keep-alive is 5 s) raced a request onto a closing connection.
     # name: the engine's own directory in the production log (TRNRT_PROD_DIR), by its port, stable across restarts
+    from .serve.parsers import serving_names
+
     app = build_app(
         eng,
-        a.served_model_name,
+        a.served_model_name
+        if a.served_model_name is not None
+        else serving_names(getattr(getattr(eng, "mcfg", None), "architecture", None))[2],
         preset=parse_engine_args(argv).preset,
         name=f"engine-{a.port}",
         generation_config=a.generation_config,
@@ -945,7 +953,11 @@ def cmd_serve(argv: list[str]) -> int:
     ap.add_argument("--engines", type=int, default=2, help="engines of --tp ranks each, on consecutive cores")
     ap.add_argument("--host", default="0.0.0.0")  # noqa: S104  an API server: reachable by design
     ap.add_argument("--port", type=int, default=8000, help="the router's port; engine i listens on port + 1 + i")
-    ap.add_argument("--served-model-name", default="glm")
+    ap.add_argument(
+        "--served-model-name",
+        default=None,
+        help='the model name the API reports and accepts; default: the served family\'s ("glm" for GLM-5.3-Flash)',
+    )
     add_generation_config_arg(ap)  # goes on to the engines, which apply it
     ap.add_argument(
         "--timeout-keep-alive",

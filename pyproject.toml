@@ -65,7 +65,10 @@ xfail_strict = true
 [tool.ruff]
 target-version = "py313"
 line-length = 120
-extend-exclude = ["build", "dist", "benchmarks/accuracy/lm_eval_patch"]  # verbatim InferenceX source (THIRD_PARTY_NOTICES.md)
+# tests/reference holds DeepSeek's released encoder and inference code, and benchmarks/accuracy/lm_eval_patch
+# InferenceX's lm-eval hooks, each kept byte for byte (THIRD_PARTY_NOTICES.md): never reformatted or linted.
+extend-exclude = ["build", "dist", "tests/reference/deepseek_v41_encoding.py", "tests/reference/deepseek_v41/model.py",
+                  "tests/reference/deepseek_v41/engram.py", "benchmarks/accuracy/lm_eval_patch"]
 
 [tool.ruff.format]
 # Traced code is never reformatted: a moved line can change a kernel's compiled binary, and with it every compile-cache

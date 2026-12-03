@@ -127,7 +127,14 @@ class ModelConfig:
 
         arch = (c.get("architectures") or [None])[0]
         if arch not in glm5_next.ARCHITECTURES:
-            raise NotImplementedError(f"architecture {arch} is not supported (have {list(glm5_next.ARCHITECTURES)})")
+            # Another family (models/families.py), its module imported only now: GLM-5.3-Flash's path is unchanged.
+            from . import families
+
+            fam = families.module(arch)
+            if fam is None:
+                have = [*glm5_next.ARCHITECTURES, *families.FAMILIES]
+                raise NotImplementedError(f"architecture {arch} is not supported (have {have})")
+            return fam.config_from_hf(cls, c, eos_ids)
         return glm5_next.config_from_hf(cls, c, eos_ids)
 
     @staticmethod

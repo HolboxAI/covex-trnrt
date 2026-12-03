@@ -212,10 +212,15 @@ The full guide covers what each step needs, start-up checks, the three builds an
 |---|---|
 | **AWS Trainium2**, `trn2.48xlarge` (16 chips, 2 engines × TP 32, LNC 2) | ✅ Supported |
 | **[GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash)** (320B MoE, 18B active, FP8, 1M-token context) | ✅ Supported |
+| **[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)** (dense, Gated DeltaNet and gated attention, BF16) | 🧪 Experimental: CPU-verified, not yet run on Trainium2 |
+| **[GLM-5.3](https://huggingface.co/zai-org/GLM-5.3)** (MoE, latent attention with a sparse indexer, FP8) | 🧪 Experimental: CPU-verified, not yet run on Trainium2 |
+| **[DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)** (MoE with MXFP4 experts, compressed sparse attention, Engram) | 🧪 Experimental: CPU-verified, not yet run on Trainium2 |
 | More open models | 🔜 Coming soon. [Request a model](https://github.com/RunanywhereAI/trnrt/issues/new?template=30-model-request.yml) |
 
-GLM-5.3-Flash is where TrnRT starts. The engine, router, caches and compile pipeline are built to carry more model
-families, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#adding-a-model-family) describes what a new one needs.
+GLM-5.3-Flash is where TrnRT starts. An experimental model's code is in the tree and matches an upstream reference on
+CPU on reduced configurations, but it has not run on Trainium2 here and no device number is claimed for it: [docs/MODELS.md](docs/MODELS.md)
+says what each one has and what it still needs. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#adding-a-model-family)
+describes what a new model family needs.
 
 ## Benchmarks
 
@@ -266,7 +271,7 @@ trnrt/
 ├── __main__.py   CLI: serve, engine, compile
 ├── serve/        OpenAI API, session-affine router, output parsers
 ├── engine/       scheduler, prefix caches, tensor parallelism
-├── models/       GLM-5.3-Flash: KDA, DSA, mHC, MoE, FP8 loading
+├── models/       GLM-5.3-Flash: KDA, DSA, mHC, MoE, FP8 loading; the experimental families
 ├── kernels/      NKI decode megakernels and prefill kernels
 └── compile/      offline compile: shapes, capture, neuronx-cc, strip
 docker/           the serving and compile image

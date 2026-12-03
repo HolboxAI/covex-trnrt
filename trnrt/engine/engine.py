@@ -405,22 +405,40 @@ class LLMEngine:
             eos_token_ids=self.mcfg.eos_token_ids,
             admission_decode_tokens=cfg.admission_decode_tokens,
             max_running=cfg.max_running,
+            recurrent=self.runner.state is not None,
             **sch.scheduler_fields(),
         )
         # The scheduler (engine/scheduler.py) runs the served prefix-cache rules for a recurrent model: a hit resumes from
         # the deepest state checkpoint at or below it, checkpoints are written inside prefill chunks and at every page
-        # boundary in decode, and a checkpoint a newer one dominates is freed when its path is released.
+        # boundary in decode, and a checkpoint a newer one dominates is freed when its path is released. A model with no
+        # recurrent state (every layer attends over its KV cache: models/families.py) resumes its longest cached page-aligned
+        # prefix and has no state pool.
+        # GLM-5.3-Flash is served with its linear-attention layers: a truncation of it that keeps none (num_layers) is
+        # refused as before. Only a family of models/families.py may have no recurrent state.
         if self.runner.state is None:
-            raise ValueError("TrnRT serves models with linear-attention layers: this model has no recurrent state")
+            from ..models import families
+
+            if families.module(self.mcfg.architecture) is None:
+                raise ValueError("TrnRT serves models with linear-attention layers: this model has no recurrent state")
+        # The host cache tier restores a prefix from a state checkpoint, so it serves recurrent models only: every preset
+        # sets host_cache_gb, and a model without recurrent state runs without the tier rather than refusing to start.
+        host_tier_on = cfg.host_cache_gb > 0 and self.runner.state is not None
+        if cfg.host_cache_gb > 0 and not host_tier_on:
+            logger.warning(
+                "host cache tier off (host_cache_gb %s): it restores prefixes from recurrent-state checkpoints, and this "
+                "model has no recurrent state; the device prefix cache still serves it",
+                cfg.host_cache_gb,
+            )
         self.scheduler = Scheduler(scfg, self.pool, self.radix, draft_fn=self._propose if cfg.spec_method else None)
-        self.scheduler.states = self.runner.state  # checkpoint rows of the state pool back the radix nodes
         self.scheduler.on_preempt = self.runner.release_slot
-        self.radix.free_ckpt = self.runner.state.free_ckpt
+        if self.runner.state is not None:
+            self.scheduler.states = self.runner.state  # checkpoint rows of the state pool back the radix nodes
+            self.radix.free_ckpt = self.runner.state.free_ckpt
         # Host memory under the radix cache (engine/host_cache.py), per rank: host_cache_ckpt_frac of it for state
         # checkpoints, the rest for KV pages. Evicted pages and checkpoints go there (a checkpoint on a running request's
         # path too, when no row is free), and a later hit copies them back.
         self.host_tier: HostTier | None = None
-        if cfg.host_cache_gb > 0:
+        if host_tier_on:
             from .host_cache import HostTier
 
             page_bytes = self.runner.kv_page_bytes()

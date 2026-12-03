@@ -1,6 +1,8 @@
 # pre-commit run --all-files   (CI runs exactly this; `make lint` too)
 # The formatter and linter skip traced code (trnrt/kernels, trnrt/models and the modules listed in pyproject.toml):
-# a moved line there can change its compiled graphs. See AGENTS.md.
+# a moved line there can change its compiled graphs. See AGENTS.md. The whitespace hooks also skip the vendored licence
+# texts, chat templates, DeepSeek encoder, goldens and released inference code: they are kept byte for byte as
+# their authors released them (some lack a final newline, which a test pins by SHA-256).
 default_install_hook_types: [pre-commit]
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -17,7 +19,7 @@ repos:
       - id: debug-statements
       - id: detect-private-key
       - id: end-of-file-fixer
-        exclude: &traced ^trnrt/(kernels|models)/
+        exclude: &traced ^(trnrt/(kernels|models)/|tests/fixtures/(LICENSE-|Qwen3\.8-27B-chat_template\.jinja|GLM-5\.3-chat_template\.jinja|DeepSeek-V4\.1-Flash-chat_template\.jinja|deepseek_v41_encoding/)|tests/fixtures/deepseek_v41/convert\.py\.txt$|tests/reference/deepseek_v41_encoding\.py$|tests/reference/deepseek_v41/(model\.py|engram\.py|LICENSE)$)
       - id: mixed-line-ending
         args: [--fix=lf]
         exclude: *traced

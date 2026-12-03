@@ -18,6 +18,26 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
   router's once its polls have seen an engine in the mode). Every response of the engine (a 500 from an unhandled
   exception excepted), and of the router once it has seen the mode, carries the header `x-trnrt-synthetic-acceptance`. The accuracy tools read every engine's mode from
   `/v1/stats` and refuse a server with any engine in it.
+- Three experimental model families: Qwen3.8-27B (`Qwen3_5ForConditionalGeneration`, `Qwen3_5ForCausalLM`), GLM-5.3
+  (`GlmMoeDsaForCausalLM`) and DeepSeek-V4.1-Flash (`DeepseekV41ForCausalLM`). Each matches an upstream reference on
+  CPU on reduced random configurations (transformers 5.17.0 for the first two; for the third, DeepSeek's released
+  inference code run in fp32 with its stale index-key read corrected, the decoder following its activation roundings by
+  default, `TRNRT_DSV41_QUANTIZE=0` turning them off) and none
+  has run on Trainium2 yet ([docs/MODELS.md](docs/MODELS.md)). GLM-5.3-Flash's code paths are unchanged.
+- The model family is chosen from `config.json`'s architecture (`trnrt/models/families.py`); a family's module is
+  imported only when its architecture is named. The families share a single-stream decoder base
+  (`trnrt/models/plain.py`).
+- The engine serves a model with no recurrent state (every layer attends over its KV cache): a prefix hit resumes the
+  longest cached page-aligned prefix before the prompt's last token, with no state checkpoints. Such a model runs without the host cache tier, which restores
+  prefixes from state checkpoints; the engine logs that the tier is off.
+- Reasoning and tool-call parsers per family: `qwen3` reasoning and `qwen3_coder` tool calls for Qwen3.8-27B, GLM's
+  for GLM-5.3, `deepseek_v41` reasoning and DSML tool calls for DeepSeek-V4.1-Flash. `/model_info` names the served
+  family's parsers, `reasoning_effort` is checked against the family's chat template, and `--served-model-name`
+  defaults to the family's name (`glm` for GLM-5.3-Flash, as before).
+- Opt-in device paths, off by default and not yet run on a device: `TRNRT_QWEN_GDN_KERNEL=1` runs Qwen3.8-27B's Gated
+  DeltaNet prefill through the NKI delta-rule kernel, and `TRNRT_GLM_MOE_EP=1` gives GLM-5.3 an expert-parallel MoE
+  layout (whole experts per rank, `trnrt/kernels/moe_ep.py`) with `tools/check_moe_ep.py` to check its kernel on a
+  NeuronCore ([docs/CONFIGURATION.md](docs/CONFIGURATION.md#environment-variables)).
 
 ### Changed
 
