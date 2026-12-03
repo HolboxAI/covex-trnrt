@@ -146,6 +146,20 @@ def serving_decode_step(attn_shard: dict, moe_shard: dict | None, dense_shard: d
     return out, k, v
 
 
+def decode_forward(embed: torch.Tensor, layers: list, final_norm: torch.Tensor, head: torch.Tensor,
+                   input_ids: torch.Tensor, k_caches: list, v_caches: list, slots: list, kv_len: int,
+                   cfg: ErgoConfig, reduce=lambda t: t) -> torch.Tensor:
+    """Single-token decode loop: embed -> per-layer serving_decode_step -> final norm -> head -> logits [V].
+    layers[i] = {"attn", "moe", "dense", "norms"}. k_caches/v_caches[i] = [S, 128] contiguous per-rank cache."""
+    x = F.embedding(input_ids, embed)[0]                 # [H] F32
+    for i, layer in enumerate(layers):
+        out, k, v = serving_decode_step(layer["attn"], layer["moe"], layer["dense"], layer["norms"],
+                                        x, slots[i], k_caches[i], v_caches[i], slots[i], kv_len, i, cfg, reduce)
+        x = out.to(torch.bfloat16)
+    h = F.rms_norm(x.float(), (cfg.hidden_size,), final_norm.float(), cfg.rms_norm_eps)
+    return F.linear(h.to(torch.bfloat16), head)
+
+
 def decode_step(attn_shard: dict, moe_shard: dict | None, dense_shard: dict | None, norms: dict,
                 x_last: torch.Tensor, position: int, k_cache: torch.Tensor, v_cache: torch.Tensor,
                 kv_len: int, layer_idx: int, cfg: ErgoConfig, reduce=lambda t: t) -> torch.Tensor:
