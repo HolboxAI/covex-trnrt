@@ -33,7 +33,7 @@
 | `trnrt/engine/spec_async.py`, `spec_synth.py` | Speculative decoding: the per-request board of device-side state the next step reads (accepted count, newest token, positions, state row, drafts), and the benchmark mode's synthetic acceptance. |
 | `trnrt/engine/tp.py` | Tensor parallelism. Rank 0 drives, the other ranks follow, through shared memory or gloo. |
 | `trnrt/engine/start_checks.py`, `start_lock.py`, `watchdog.py` | Host checks before start (free devices, contiguous host memory, every rank pinnable to its NUMA node), one engine starting at a time, and turning a device hang into a clean exit. |
-| `trnrt/models/` | GLM-5.3-Flash: the decoder, KDA linear attention, DSA sparse attention, mHC, the MoE, and FP8 loading. |
+| `trnrt/models/` | GLM-5.3-Flash: the decoder, KDA linear attention, DSA sparse attention, mHC, the MoE, and FP8 loading. The experimental families ([MODELS.md](MODELS.md)): `families.py` (architecture to family), `plain.py` (their single-stream decoder base), and each family's modules. |
 | `trnrt/kernels/` | NKI kernels: decode megakernels, prefill kernels, in-kernel collectives ([MEGAKERNELS.md](MEGAKERNELS.md)). |
 | `trnrt/compile/` | The offline pipeline: shapes from safetensors headers, capture of every graph, a neuronx-cc farm, NEFF strip. |
 | `docker/` | The image (base pinned by digest) and `check_image.py`, which checks every Neuron piece at build time. |
@@ -72,18 +72,21 @@ Neuron SDK misses.
 
 ## Adding a model family
 
-TrnRT serves one model family today. The model-facing contract a second family must meet:
+GLM-5.3-Flash was the first family; Qwen3.5 (Qwen3.8-27B), GLM-5.3 and DeepSeek-V4.1-Flash are experimental
+families built the way the table below describes ([MODELS.md](MODELS.md)). The model-facing contract a family meets:
 
-| Layer | Today | What a new family provides |
+| Layer | GLM-5.3-Flash | Another family |
 |---|---|---|
-| Config | `ModelConfig.from_config_dict` dispatches on `architectures` to `glm5_next.config_from_hf` | A `config_from_hf` for its architecture names |
-| Weights | `loader.ARCHITECTURES` maps the architecture to `DecoderForCausalLM`, and the loader knows GLM's tensor names | Its tensor-name map and any packing |
-| Model | `ModelRunner` calls `kv_shapes`, `bind_kv_cache`, `aux_kv_shapes`, `bind_aux_kv`, `state_shapes`, `token_state_shapes`, `forward_decode`, `forward_prefill`, `layer_kind` and `group_fn` | The same methods on its model class |
-| Engine | `engine.py` sets the KDA and DSA decode routes and requires recurrent state | Its own routes, or none |
-| Chat | `serve/parsers.py` parses GLM's reasoning and tool-call format | A parser for its output format |
+| Config | `ModelConfig.from_config_dict` tries `glm5_next.config_from_hf` first | `trnrt/models/families.py` maps the architecture to its module, imported only then; the module's `config_from_hf` returns a `ModelConfig` subclass carrying its own fields |
+| Weights | `loader.ARCHITECTURES` maps the architecture to `DecoderForCausalLM`, and the loader knows GLM's tensor names | the module's `load_model`: Qwen3.5 and GLM-5.3 build on `plain.load` (the meta device, then each layer filled from the checkpoint); DeepSeek-V4.1-Flash reads its released format with its own reader (`models/dsv41_ckpt.py`) |
+| Model | `ModelRunner` calls `kv_shapes`, `bind_kv_cache`, `aux_kv_shapes`, `bind_aux_kv`, `state_shapes`, `token_state_shapes`, `forward_decode`, `forward_prefill`, `layer_kind` and `group_fn` | the same methods, from `plain.PlainDecoder`: by default one residual stream and flat layers whose arithmetic reads their own tensors, so `group_fn` traces runs of them as it does Flash's. A family may override that: DeepSeek-V4.1-Flash keeps four hyper-connection streams and its `group_fn` closes over its layers |
+| Engine | `engine.py` sets the KDA and DSA decode routes and resumes prefixes from recurrent-state checkpoints | a family with recurrent state uses the same checkpoints; one without (every layer attends over its KV cache) resumes the longest cached page-aligned prefix before the prompt's last token (`SchedulerConfig.recurrent`) and runs without the host cache tier, which restores from state checkpoints |
+| Chat | `serve/parsers.py` parses GLM's reasoning and tool-call format | `families.Family` names the reasoning and tool-call parsers and the default `--served-model-name` |
 
 The router, the page pool, the sampler, tensor parallelism and the compile cache layout do not depend on the model.
-The engine, scheduler and prefix caches still assume a hybrid model with recurrent state (the engine refuses a model
-without it), and the compile steps know GLM's tensor names. A second family starts by lifting those assumptions. Open a
+The compile pipeline's load-time decisions (`trnrt compile decisions`) know GLM-5.3-Flash's MoE only. A new family is
+imported lazily and edits none of GLM-5.3-Flash's traced files beyond the two host-side dispatch lines, so its graphs
+and compile cache are expected to stay as they are; that holds as proven only once `tools/graph_equiv.py` and identical
+cache-key lists show it, which a change to a shared traced file always needs. Open a
 [model request](https://github.com/RunanywhereAI/trnrt/issues/new?template=30-model-request.yml) to discuss a family
 before starting on one.

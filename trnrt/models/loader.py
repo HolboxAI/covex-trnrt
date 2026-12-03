@@ -134,7 +134,16 @@ def load_model(path: str, cfg: ModelConfig, dtype: torch.dtype, device: torch.de
     checkpoint's multi-token-prediction layer (DecoderForCausalLM's mtp; cfg.mtp_layers must be set)."""
     cls = ARCHITECTURES.get(cfg.architecture)
     if cls is None:
-        raise NotImplementedError(f"architecture {cfg.architecture} is not supported (have: {sorted(ARCHITECTURES)})")
+        # Another family (models/families.py) builds and loads its own model; GLM-5.3-Flash's path below is unchanged.
+        from . import families
+
+        fam = families.module(cfg.architecture)
+        if fam is None:
+            have = sorted([*ARCHITECTURES, *families.FAMILIES])
+            raise NotImplementedError(f"architecture {cfg.architecture} is not supported (have: {have})")
+        return fam.load_model(path, cfg, dtype, device, max_positions, tp_rank=tp_rank, tp_size=tp_size,
+                              tp_group=tp_group, keep_fp8=keep_fp8, fp8_max=fp8_max, vocab_parallel=vocab_parallel,
+                              moe_kernel=moe_kernel, attn_tp=attn_tp, attn_group=attn_group, mtp=mtp)
     # Build on the meta device and materialise piece by piece: a module is allocated on the
     # host, filled from the checkpoint and moved to `device` before the next one is
     # allocated, so host memory peaks at one layer per rank instead of the whole shard.

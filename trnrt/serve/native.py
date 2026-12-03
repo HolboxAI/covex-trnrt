@@ -37,6 +37,7 @@ from .. import __version__
 from ..engine.request import SamplingParams
 from ..metrics import kv_pages
 from .api import _NEUTRAL, MAX_N, _bad, _body, _Detok, _error, _flag, _int, _params, _unless_disconnected
+from .parsers import serving_names
 
 if TYPE_CHECKING:
     from concurrent.futures import ThreadPoolExecutor
@@ -53,8 +54,6 @@ GENERATE_MAX_NEW_TOKENS = 128
 MAX_RID_CHARS = 256
 # How long /health_generate waits for a step to end.
 HEALTH_GENERATE_TIMEOUT_S = 20.0
-# The names of the reasoning and tool-call parsers that serve/parsers.py implements.
-REASONING_PARSER, TOOL_CALL_PARSER = "glm45", "glm47"
 # The /flush_cache answer on success.
 FLUSHED = (
     "Cache flushed.\nPlease check backend logs for more details. (When there are running or waiting requests, the "
@@ -405,6 +404,8 @@ def add_routes(
     tok = engine.tokenizer
     eos = tuple(getattr(engine.mcfg, "eos_token_ids", ()) or ())
     model_type, architectures = _checkpoint_ids(getattr(engine, "model_path", None))
+    # the parsers of the served model's family (serve/parsers.py), GLM's for GLM-5.3-Flash
+    reasoning_parser, tool_call_parser, _ = serving_names(getattr(getattr(engine, "mcfg", None), "architecture", None))
 
     def load() -> dict:
         """The /get_load entry for this engine (num_tokens is the KV tokens in use plus the waiting requests' tokens,
@@ -441,8 +442,8 @@ def add_routes(
             "is_generation": True,
             # sampling defaults only: max_new_tokens caps an unset limit, and a client sending it back would set one
             "preferred_sampling_params": {k: v for k, v in gen_defaults.items() if k != "max_new_tokens"} or None,
-            "reasoning_parser": REASONING_PARSER,
-            "tool_call_parser": TOOL_CALL_PARSER,
+            "reasoning_parser": reasoning_parser,
+            "tool_call_parser": tool_call_parser,
             "has_image_understanding": False,
             "has_audio_understanding": False,
             "model_type": model_type,

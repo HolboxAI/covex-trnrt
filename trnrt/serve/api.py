@@ -70,11 +70,13 @@ from ..metrics import Metrics, kv_pages, spec_stats
 from . import benchmark_mode
 from .dashboard import PAGE as DASHBOARD_PAGE
 from .parsers import (
-    THINK_CLOSE,
+    DEFAULT_REASONING_PARSER,
+    REASONING_PARSERS,
     THINK_OPEN,
     StreamParser,
     chat_finish_reason,
     parse_full,
+    serving_names,
     template_messages,
     tool_choice_error,
     tools_error,
@@ -1501,6 +1503,34 @@ _TEMPLATE_ARGS = {
 # GLM-5.3-Flash's template (chat_template.jinja at eb9eb208) renders reasoning_effort "low" or "high" as that effort
 # and any other value as "Max", its default: every other value would be answered at Max without a word.
 REASONING_EFFORTS = ("low", "high", "max")
+# Qwen3.8-27B's template takes "xhigh" (its default), "medium" or "low" and raises on anything else; DeepSeek-V4.1's
+# takes "low", "medium", "high" (its default) or "max", or an integer from 1 to 100 (a bool is no integer here).
+QWEN_REASONING_EFFORTS = ("xhigh", "medium", "low")
+DEEPSEEK_REASONING_EFFORTS = ("low", "medium", "high", "max")
+
+
+def reasoning_effort_error(reasoning: str, effort) -> str | None:
+    """None when the chat template of the model whose reasoning parser is `reasoning` honours `effort`, else why not.
+    The names are serve/parsers.py's reasoning parsers, which identify the families (trnrt/models/families.py)."""
+    if reasoning == "qwen3":
+        if effort in QWEN_REASONING_EFFORTS:
+            return None
+        return f"reasoning_effort must be one of {', '.join(QWEN_REASONING_EFFORTS)} (xhigh is the default)"
+    if reasoning == "deepseek_v41":
+        if effort in DEEPSEEK_REASONING_EFFORTS or (
+            isinstance(effort, int) and not isinstance(effort, bool) and 1 <= effort <= 100
+        ):
+            return None
+        return (
+            f"reasoning_effort must be one of {', '.join(DEEPSEEK_REASONING_EFFORTS)} or an integer from 1 to 100 "
+            f"(high is the default)"
+        )
+    if effort in REASONING_EFFORTS:
+        return None
+    return (
+        f"reasoning_effort must be one of {', '.join(REASONING_EFFORTS)} (max is the default); the chat "
+        f"template answers any other value at max"
+    )
 
 
 @functools.lru_cache(maxsize=8)
@@ -1527,10 +1557,11 @@ def template_variables(tok) -> set[str] | None:
     return out
 
 
-def template_kwargs(tok, body: dict) -> tuple[dict, bool | None]:
+def template_kwargs(tok, body: dict, reasoning: str = DEFAULT_REASONING_PARSER) -> tuple[dict, bool | None]:
     """The chat template's extra variables for a request: its chat_template_kwargs, plus a top-level reasoning_effort
     (the OpenAI field). 400 for a variable the template never reads, which would be ignored, and for a reasoning
-    effort GLM-5.3-Flash's template does not honour.
+    effort the model's template does not honour (reasoning_effort_error: `reasoning` is its reasoning parser's name,
+    GLM-5.3-Flash's by default).
 
     enable_thinking is the exception: GLM-5.3-Flash's template has none and always opens the
     reasoning block. On a template without it, it is taken out and returned second, so chat_prompt can check it against
@@ -1560,11 +1591,10 @@ def template_kwargs(tok, body: dict) -> tuple[dict, bool | None]:
     unread = sorted(k for k in kw if k not in used)
     if unread:
         raise _bad(f"the model's chat template does not use {', '.join(unread)}; it would be ignored")
-    if "reasoning_effort" in kw and kw["reasoning_effort"] not in REASONING_EFFORTS:
-        raise _bad(
-            f"reasoning_effort must be one of {', '.join(REASONING_EFFORTS)} (max is the default); the chat "
-            f"template answers any other value at max"
-        )
+    if "reasoning_effort" in kw:
+        error = reasoning_effort_error(reasoning, kw["reasoning_effort"])
+        if error:
+            raise _bad(error)
     return kw, thinking
 
 
@@ -1582,11 +1612,14 @@ def _cached_ids(tok, messages: list, kwargs: dict, cache: PromptCache, session) 
     return cache.encode(text, key, served=lambda: _template_ids(tok, messages, kwargs))
 
 
-def chat_prompt(tok, body: dict, cache: PromptCache | None = None) -> tuple[list[int], dict]:
+def chat_prompt(
+    tok, body: dict, cache: PromptCache | None = None, formats: tuple[str, str] | None = None
+) -> tuple[list[int], dict]:
     """A /v1/chat/completions request's prompt ids, rendered by the model's chat template from its messages (assistant
     tool_calls arguments as objects: parsers.template_messages), and the StreamParser / parse_full arguments its output
     is parsed with. HTTPException 400 on a malformed request. With `cache` (TRNRT_PROMPT_CACHE_MB) the ids come through
-    the prompt token cache, the same ids."""
+    the prompt token cache, the same ids. `formats`: the (reasoning parser, tool-call parser) names of the served model
+    (parsers.serving_names); None is GLM-5.3-Flash's, and the parse arguments then carry no format names."""
     messages = body.get("messages")
     if messages is None or messages == []:
         raise HTTPException(status_code=400, detail="messages is required")
@@ -1596,7 +1629,7 @@ def chat_prompt(tok, body: dict, cache: PromptCache | None = None) -> tuple[list
         messages = template_messages(messages, developer_to_system=not template_knows_developer(tok))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from None
-    kwargs, thinking = template_kwargs(tok, body)
+    kwargs, thinking = template_kwargs(tok, body, formats[0] if formats else DEFAULT_REASONING_PARSER)
     tool_choice = body.get("tool_choice")
     error = tool_choice_error(tool_choice)
     if error:
@@ -1615,20 +1648,24 @@ def chat_prompt(tok, body: dict, cache: PromptCache | None = None) -> tuple[list
     else:
         ids = _template_ids(tok, messages, kwargs)
     # With thinking on, the template opens the reasoning block in the prompt and the output starts inside it; with
-    # thinking off it closes the block there, and the output starts with the answer.
+    # thinking off it closes the block there, and the output starts with the answer. The block's start tag is the served
+    # family's (`<think>` but for Amazon Ergo's `<ctrl1>`).
+    start = REASONING_PARSERS[formats[0]].start if formats else THINK_OPEN
     tail = tok.decode(ids[-4:]).rstrip()
-    if thinking is not None and thinking != tail.endswith(THINK_OPEN):
+    if thinking is not None and thinking != tail.endswith(start):
         raise _bad(
             f"this model's chat template has no enable_thinking: thinking is always "
-            f'{"on" if tail.endswith(THINK_OPEN) else "off"}. For less reasoning send reasoning_effort "low"'
+            f'{"on" if tail.endswith(start) else "off"}. For less reasoning send reasoning_effort "low"'
         )
     # parallel_tool_calls=False keeps only the first call.
     parse = {
         "tools": bool(tools),
-        "thinking_open": tail.endswith(THINK_OPEN),
+        "thinking_open": tail.endswith(start),
         "tool_defs": tools,
         "parallel_tool_calls": parallel,
     }
+    if formats is not None:
+        parse["reasoning"], parse["tool_parser"] = formats
     return ids, parse
 
 
@@ -1874,14 +1911,15 @@ class Run:
     def reasoning_tokens(self, i: int) -> int | None:
         """The output tokens choice i spent reasoning: those before its first `</think>` (between `<think>` and it
         when the prompt did not open the block), counted on its ids; None if the tokenizer has no single id for the
-        tags."""
-        close = _tag_id(self.tok, THINK_CLOSE)
+        tags. The tags are the served family's reasoning format's (Amazon Ergo's `<ctrl1>` / `<ctrl2>`)."""
+        fmt = REASONING_PARSERS[(self.parse or {}).get("reasoning", DEFAULT_REASONING_PARSER)]
+        close = _tag_id(self.tok, fmt.end)
         ids = self.ids[i]
         if close is None:
             return None
         start = 0
         if not (self.parse or {}).get("thinking_open"):
-            opening = _tag_id(self.tok, THINK_OPEN)
+            opening = _tag_id(self.tok, fmt.start)
             if opening is None or opening not in ids:
                 return 0
             start = ids.index(opening) + 1
@@ -1984,6 +2022,8 @@ def build_app(
         return {"object": "list", "data": [{"id": model_name, "object": "model", "owned_by": "trnrt"}]}
 
     eos = tuple(getattr(engine.mcfg, "eos_token_ids", ()) or ())
+    # the reasoning and tool-call parsers of the served model's family (models/families.py); GLM-5.3-Flash's by default
+    formats = serving_names(getattr(engine.mcfg, "architecture", None))[:2]
 
     async def start_run(body: dict, prompt_ids: list[int], params: SamplingParams, parse: dict | None = None) -> Run:
         """A request's choices handed to the engine and accepted (Run.start). parse: a chat request's parser arguments
@@ -2002,7 +2042,7 @@ def build_app(
         """A /v1/chat/completions body's run: its prompt rendered on the prompt thread, its sampling checked, its choices
         accepted. The Responses and Messages APIs (serve/responses.py, serve/anthropic.py) translate into this."""
         ids, parse = await asyncio.get_running_loop().run_in_executor(
-            prompt_pool, chat_prompt, prompt_tok, body, prompt_cache
+            prompt_pool, chat_prompt, prompt_tok, body, prompt_cache, formats
         )
         # max_tokens defaults to the rest of the context: reasoning at the template's default effort
         # (Max) can run long, and a smaller hidden default would cut the answer off
@@ -2165,7 +2205,7 @@ def build_app(
             for key in ("add_generation_prompt", "continue_final_message"):
                 if not _neutral(body.get(key), _NEUTRAL[key]):
                     raise _bad(f"{key} is not supported; send the request without it")
-            ids, _ = chat_prompt(prompt_tok, body)
+            ids, _ = chat_prompt(prompt_tok, body, formats=formats)
             seqs, batch = [ids], False
         else:
             prompt = body["prompt"]
@@ -2245,7 +2285,7 @@ def build_app(
     def count_tokens(body: dict) -> dict:
         """Anthropic's count_tokens: the prompt the same request to /v1/messages would send the engine, rendered on the
         prompt thread as a chat prompt is (/tokenize counts the same way)."""
-        ids, _ = chat_prompt(prompt_tok, anthropic.to_chat(body))
+        ids, _ = chat_prompt(prompt_tok, anthropic.to_chat(body), formats=formats)
         return {"input_tokens": len(ids)}
 
     @app.post("/v1/messages/count_tokens")

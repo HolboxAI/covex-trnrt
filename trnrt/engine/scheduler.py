@@ -110,6 +110,10 @@ class SchedulerConfig:
     priority_preemption_threshold: int = 10
     max_queued_requests: int | None = None
     max_queued_tokens: int | None = None  # prompt tokens waiting, at most
+    # A model with recurrent state (linear-attention layers) resumes a prefix only from a state checkpoint, which the
+    # rules above place. A model without one (every layer attends over its KV cache, models/families.py) resumes any
+    # cached page-aligned prefix and takes no checkpoints: recurrent False.
+    recurrent: bool = True
 
     def __post_init__(self) -> None:
         if self.policy not in POLICIES:
@@ -513,7 +517,7 @@ class Scheduler:
         already holds."""
         ps = self.cfg.page_size
         b = (start + n) // ps * ps
-        if b <= start:
+        if b <= start or not self.cfg.recurrent:
             return None
         row = self._alloc_ckpt()
         if row is None:
@@ -553,10 +557,7 @@ class Scheduler:
                 self.waiting = deque(sorted(self.waiting, key=lambda r: r.arrival_time))
                 return
             ps = c.page_size
-            hit = {
-                id(r): self.radix.match_checkpoint(r.token_ids, self._prompt_pages(r, ps))[0].num_pages
-                for r in self.waiting
-            }
+            hit = {id(r): self._match(r.token_ids, self._prompt_pages(r, ps))[0].num_pages for r in self.waiting}
             self.waiting = deque(sorted(self.waiting, key=lambda r: -hit[id(r)]))
             return
         self.waiting = deque(sorted(self.waiting, key=self._wait_key))
@@ -671,7 +672,7 @@ class Scheduler:
                 continue
             # Leave at least one token to compute: the step must produce logits.
             limit = (req.num_tokens - 1) // ps
-            match, kv_pages = self.radix.match_checkpoint(req.token_ids, max_pages=limit)
+            match, kv_pages = self._match(req.token_ids, max_pages=limit)
             if self.host is not None:
                 match, kv_pages = self._restore(req, match, kv_pages, limit)
             cached = match.num_pages * ps
@@ -768,6 +769,14 @@ class Scheduler:
 
     # -- recurrent-state checkpoints ------------------------------------------------------
 
+    def _match(self, ids: list[int], max_pages: int | None = None):
+        """(the prefix a request resumes from, the page count of the plain KV match): a recurrent model's stops at its
+        deepest checkpoint (radix_cache.py match_checkpoint); a model without recurrent state resumes the whole match."""
+        if self.cfg.recurrent:
+            return self.radix.match_checkpoint(ids, max_pages=max_pages)
+        m = self.radix.match_prefix(ids, max_pages)
+        return m, m.num_pages
+
     @staticmethod
     def _prompt_pages(req: Request, ps: int) -> int:
         """Pages of the prompt a checkpoint may end on: those before the newest token."""
@@ -782,6 +791,8 @@ class Scheduler:
         """A request arriving while another is still prefilling a prefix they share: make the end of the
         shared pages a checkpoint target of the one computing it, if it has not passed it yet, so `req`
         resumes from it."""
+        if not self.cfg.recurrent:
+            return
         for other in self.running:
             if other.is_decoding or other.status is not Status.RUNNING:
                 continue
@@ -809,16 +820,16 @@ class Scheduler:
                 continue
             if best is None:  # what req resumes from now (its checkpoint match)
                 ps = self.cfg.page_size
-                best = (
-                    self.radix.match_checkpoint(req.token_ids, max_pages=self._prompt_pages(req, ps))[0].num_pages * ps
-                )
+                best = self._match(req.token_ids, max_pages=self._prompt_pages(req, ps))[0].num_pages * ps
             if max(soon) > best:
                 return True
         return False
 
     def _junctions_ahead(self, req: Request, cached: int) -> list[int]:
         """The page-aligned prefixes `req` shares with other waiting or running requests, past what it
-        resumes from: distinct lengths, the shortest (most widely shared) MAX_AHEAD."""
+        resumes from: distinct lengths, the shortest (most widely shared) MAX_AHEAD. None without recurrent state."""
+        if not self.cfg.recurrent:
+            return []
         out = set()
         for other in list(self.waiting) + self.running:
             if other is not req:
@@ -831,7 +842,9 @@ class Scheduler:
         """Positions past `cached` where this prefill should leave a checkpoint (page multiples
         below the newest token): the radix junction (KV other requests share runs past the last
         checkpoint), the junctions with requests still queued or running (`ahead`), and the
-        prompt's last page boundary."""
+        prompt's last page boundary. None without recurrent state."""
+        if not self.cfg.recurrent:
+            return []
         ps = self.cfg.page_size
         last = (req.num_tokens - 1) // ps * ps
         out = {last}
