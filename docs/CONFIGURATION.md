@@ -59,6 +59,13 @@ still wins over the build.
 The seats, the bucket ladders, the pool sizes, the page size and the kernel routes are graph shapes: changing any of
 them needs a new capture. `python -m trnrt engine` runs one engine without the router.
 
+Long contexts: a 4,096-row prefill chunk at a context of 256K to 512K tokens runs in the 4,096-page bucket (1M tokens),
+and DSA's selection scans every pool of the bucket. `--prefill-page-buckets 1024,2048,4096 --prefill-page-min-rows
+4096` gives those chunks a 2,048-page bucket: on the throughput build, such a chunk takes 613.6 ms instead of 649.5 ms
+(-5.5%) and a cold 720,000-token prompt 109.7 s instead of 112.0 s (-2.1%); chunks up to 256K and past 512K are
+unchanged. It adds two prefill graphs (C 2048 and 4096 at 2,048 pages) to capture and to device memory; adding the
+3,072-page bucket as well does not fit the throughput build's device memory. Not yet a build's default.
+
 ## The host cache
 
 Host memory under the prefix cache holds the KV pages and linear-attention state checkpoints the device evicts, and a
