@@ -206,6 +206,22 @@ def prefill_step(attn_shard: dict, moe_shard: dict | None, dense_shard: dict | N
     return _residual_gate(ffn_out, h, norms["post_ffn_norm"], norms["post_ffn_residual"], cfg)
 
 
+def prefill_forward(embed: torch.Tensor, layers: list, final_norm: torch.Tensor, head: torch.Tensor,
+                    input_ids: torch.Tensor, k_caches: list, v_caches: list, slot_start: int,
+                    cfg: ErgoConfig, reduce=lambda t: t) -> torch.Tensor:
+    """Multi-token prefill loop: embed -> per-layer prefill_step -> final norm -> head -> logits [S, V].
+    layers[i] = {"attn", "moe", "dense", "norms"}; k_caches/v_caches[i] = [slots, 128]."""
+    S = input_ids.shape[0]
+    x = F.embedding(input_ids, embed)                          # [S, H] F32
+    positions = torch.arange(slot_start, slot_start + S)
+    for i, layer in enumerate(layers):
+        x = prefill_step(layer["attn"], layer["moe"], layer["dense"], layer["norms"], x, positions,
+                         k_caches[i], v_caches[i], slot_start, i, cfg, reduce)
+        x = x.to(torch.bfloat16)
+    h = F.rms_norm(x.float(), (cfg.hidden_size,), final_norm.float(), cfg.rms_norm_eps)
+    return F.linear(h.to(torch.bfloat16), head)
+
+
 def decode_step(attn_shard: dict, moe_shard: dict | None, dense_shard: dict | None, norms: dict,
                 x_last: torch.Tensor, position: int, k_cache: torch.Tensor, v_cache: torch.Tensor,
                 kv_len: int, layer_idx: int, cfg: ErgoConfig, reduce=lambda t: t) -> torch.Tensor:
