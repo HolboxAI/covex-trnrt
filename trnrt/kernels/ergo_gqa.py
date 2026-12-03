@@ -399,3 +399,158 @@ def run_ergo_gqa_decode(
     else:
         ctx = ergo_gqa_decode_kernel(q_in, k_blocks, v_blocks, mask_blocks, scale)
     return F.linear(ctx, wo)
+
+
+def _diag_causal_mask(block: int = KV_BLOCK, device: torch.device | None = None) -> torch.Tensor:
+    """[block, block] FP32 additive causal mask for the diagonal prefill block: -1e9 above the diagonal."""
+    i = torch.arange(block, device=device)
+    j = torch.arange(block, device=device)
+    return torch.where(
+        j[None, :] > i[:, None],
+        torch.full((block, block), -1e9, dtype=torch.float32, device=device),
+        torch.zeros((block, block), dtype=torch.float32, device=device),
+    )
+
+
+if nki is not None:
+
+    @nki.jit
+    def ergo_gqa_prefill_global_kernel(
+        q_in,  # bf16 [128, S] (one Q head, S queries; S % 128 == 0)
+        k_in,  # bf16 [128, S] (one KV head, S keys)
+        v_in,  # bf16 [128, S] (one KV head, S values)
+        diag_mask_f32,  # float32 [128, 128] causal mask for the diagonal block
+        scale_f32: float,
+    ):
+        """Chunked causal prefill for one TP=64 Ergo rank (global NoPE layers), S >= 128.
+
+        Queries are processed in 128-token blocks; each block streams over its causal KV prefix with
+        online softmax (flash-attention style), so no [S, S] score matrix is ever materialized.
+        """
+        S = q_in.shape[1]
+        n_blk = S // KV_BLOCK
+        out = nl.ndarray((HEAD_DIM, S), dtype=nl.bfloat16, buffer=nl.shared_hbm)
+
+        q_sb = nl.ndarray((HEAD_DIM, KV_BLOCK), dtype=nl.bfloat16, buffer=nl.sbuf)
+        k_sb = nl.ndarray((HEAD_DIM, KV_BLOCK), dtype=nl.bfloat16, buffer=nl.sbuf)
+        v_sb = nl.ndarray((KV_BLOCK, HEAD_DIM), dtype=nl.bfloat16, buffer=nl.sbuf)
+        m_sb = nl.ndarray((KV_BLOCK, 1), dtype=nl.float32, buffer=nl.sbuf)
+        l_sb = nl.ndarray((KV_BLOCK, 1), dtype=nl.float32, buffer=nl.sbuf)
+        acc_sb = nl.ndarray((KV_BLOCK, HEAD_DIM), dtype=nl.float32, buffer=nl.sbuf)
+        sc_p = nl.ndarray((KV_BLOCK, KV_BLOCK), dtype=nl.float32, buffer=nl.psum)
+        sc_sb = nl.ndarray((KV_BLOCK, KV_BLOCK), dtype=nl.float32, buffer=nl.sbuf)
+        blk_max = nl.ndarray((KV_BLOCK, 1), dtype=nl.float32, buffer=nl.sbuf)
+        new_max = nl.ndarray((KV_BLOCK, 1), dtype=nl.float32, buffer=nl.sbuf)
+        diff_m = nl.ndarray((KV_BLOCK, 1), dtype=nl.float32, buffer=nl.sbuf)
+        alpha = nl.ndarray((KV_BLOCK, 1), dtype=nl.float32, buffer=nl.sbuf)
+        shifted = nl.ndarray((KV_BLOCK, KV_BLOCK), dtype=nl.float32, buffer=nl.sbuf)
+        probs = nl.ndarray((KV_BLOCK, KV_BLOCK), dtype=nl.float32, buffer=nl.sbuf)
+        blk_sum = nl.ndarray((KV_BLOCK, 1), dtype=nl.float32, buffer=nl.sbuf)
+        l_scaled = nl.ndarray((KV_BLOCK, 1), dtype=nl.float32, buffer=nl.sbuf)
+        probs_bf = nl.ndarray((KV_BLOCK, KV_BLOCK), dtype=nl.bfloat16, buffer=nl.sbuf)
+        probs_t_p = nl.ndarray((KV_BLOCK, KV_BLOCK), dtype=nl.bfloat16, buffer=nl.psum)
+        probs_t = nl.ndarray((KV_BLOCK, KV_BLOCK), dtype=nl.bfloat16, buffer=nl.sbuf)
+        pv_p = nl.ndarray((KV_BLOCK, HEAD_DIM), dtype=nl.float32, buffer=nl.psum)
+        pv_sb = nl.ndarray((KV_BLOCK, HEAD_DIM), dtype=nl.float32, buffer=nl.sbuf)
+        acc_scaled = nl.ndarray((KV_BLOCK, HEAD_DIM), dtype=nl.float32, buffer=nl.sbuf)
+        inv_l = nl.ndarray((KV_BLOCK, 1), dtype=nl.float32, buffer=nl.sbuf)
+        out_bf = nl.ndarray((KV_BLOCK, HEAD_DIM), dtype=nl.bfloat16, buffer=nl.sbuf)
+
+        for qb in range(n_blk):
+            nisa.dma_copy(dst=q_sb, src=q_in[:, qb * KV_BLOCK : (qb + 1) * KV_BLOCK])
+            nisa.memset(dst=m_sb, value=-1e9)
+            nisa.memset(dst=l_sb, value=0.0)
+            nisa.memset(dst=acc_sb, value=0.0)
+
+            for kb in range(qb + 1):
+                nisa.dma_copy(dst=k_sb, src=k_in[:, kb * KV_BLOCK : (kb + 1) * KV_BLOCK])
+                nisa.dma_copy(dst=v_sb, src=v_in[:, kb * KV_BLOCK : (kb + 1) * KV_BLOCK])
+
+                nisa.nc_matmul(dst=sc_p, stationary=q_sb, moving=k_sb, accumulate=False)
+                nisa.tensor_scalar(dst=sc_sb, data=sc_p, op0=nl.multiply, operand0=float(scale_f32))
+                if kb == qb:
+                    nisa.tensor_tensor(dst=sc_sb, data1=sc_sb, data2=diag_mask_f32, op=nl.add)
+
+                nisa.tensor_reduce(dst=blk_max, op=nl.max, data=sc_sb, axis=1)
+                nisa.tensor_tensor(dst=new_max, data1=m_sb, data2=blk_max, op=nl.maximum)
+                nisa.tensor_tensor(dst=diff_m, data1=m_sb, data2=new_max, op=nl.subtract)
+                nisa.activation(dst=alpha, op=nl.exp, data=diff_m)
+                nisa.tensor_scalar(dst=shifted, data=sc_sb, op0=nl.subtract, operand0=new_max)
+                nisa.activation(dst=probs, op=nl.exp, data=shifted)
+                nisa.tensor_reduce(dst=blk_sum, op=nl.add, data=probs, axis=1)
+
+                nisa.tensor_tensor(dst=l_scaled, data1=l_sb, data2=alpha, op=nl.multiply)
+                nisa.tensor_tensor(dst=l_sb, data1=l_scaled, data2=blk_sum, op=nl.add)
+                nisa.tensor_copy(dst=m_sb, src=new_max)
+
+                nisa.tensor_copy(dst=probs_bf, src=probs)
+                nisa.nc_transpose(dst=probs_t_p, data=probs_bf)
+                nisa.tensor_copy(dst=probs_t, src=probs_t_p)
+                nisa.nc_matmul(dst=pv_p, stationary=probs_t, moving=v_sb, accumulate=False)
+                nisa.tensor_copy(dst=pv_sb, src=pv_p)
+
+                nisa.tensor_scalar(dst=acc_scaled, data=acc_sb, op0=nl.multiply, operand0=alpha)
+                nisa.tensor_tensor(dst=acc_sb, data1=acc_scaled, data2=pv_sb, op=nl.add)
+
+            nisa.reciprocal(dst=inv_l, data=l_sb)
+            nisa.tensor_scalar(dst=acc_sb, data=acc_sb, op0=nl.multiply, operand0=inv_l)
+            nisa.tensor_copy(dst=out_bf, src=acc_sb)
+            nisa.dma_copy(dst=out[:, qb * KV_BLOCK : (qb + 1) * KV_BLOCK], src=out_bf)
+
+        return out
+
+else:
+    ergo_gqa_prefill_global_kernel = None
+
+
+def run_ergo_gqa_prefill(
+    x_bf16: torch.Tensor,
+    wqkv: torch.Tensor,
+    wo: torch.Tensor,
+    q_norm_w: torch.Tensor,
+    k_norm_w: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    *,
+    is_local: bool,
+    window: int = 512,
+    eps: float = 1e-12,
+    scaling: float | None = None,
+    simulate: bool = False,
+) -> torch.Tensor:
+    """Run prefill attention for one TP=64 Ergo rank. Global (NoPE) layers use the chunked NKI
+    kernel for S >= 128; local layers and short sequences fall back to the exact torch reference."""
+    if nki is None:
+        raise RuntimeError("nki package is required for run_ergo_gqa_prefill; refusing silent fallback")
+    seq = x_bf16.shape[0]
+    scale = (HEAD_DIM**-0.5) if scaling is None else float(scaling)
+    if is_local or seq < KV_BLOCK or seq % KV_BLOCK != 0:
+        return ergo_gqa_rank_torch_ref(
+            x_bf16, wqkv, wo, q_norm_w, k_norm_w, cos, sin, is_local=is_local, window=window, eps=eps, scaling=scaling
+        )
+
+    qkv = F.linear(x_bf16.to(torch.bfloat16), wqkv)
+    q, k, v = qkv.split((HEAD_DIM, HEAD_DIM, HEAD_DIM), dim=-1)
+    q = F.rms_norm(q.view(1, seq, 1, HEAD_DIM), (HEAD_DIM,), q_norm_w.float(), eps).to(torch.bfloat16)
+    k = F.rms_norm(k.view(1, seq, 1, HEAD_DIM), (HEAD_DIM,), k_norm_w.float(), eps).to(torch.bfloat16)
+    v = v.view(seq, HEAD_DIM)
+
+    q_in = q.view(seq, HEAD_DIM).t().contiguous()  # [128, S]
+    k_in = k.view(seq, HEAD_DIM).t().contiguous()
+    v_in = v.t().contiguous()
+    diag_mask = _diag_causal_mask(KV_BLOCK, device=x_bf16.device)
+
+    if simulate:
+        import ml_dtypes
+
+        ctx_np = nki.simulate(ergo_gqa_prefill_global_kernel)(
+            q_in.detach().float().numpy().astype(ml_dtypes.bfloat16),
+            k_in.detach().float().numpy().astype(ml_dtypes.bfloat16),
+            v_in.detach().float().numpy().astype(ml_dtypes.bfloat16),
+            diag_mask.detach().numpy(),
+            scale,
+        )
+        ctx = torch.from_numpy(ctx_np.astype(np.float32)).to(dtype=torch.bfloat16, device=x_bf16.device)
+    else:
+        ctx = ergo_gqa_prefill_global_kernel(q_in, k_in, v_in, diag_mask, scale)
+    return F.linear(ctx.view(seq, HEAD_DIM), wo)

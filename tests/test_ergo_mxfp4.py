@@ -14,6 +14,7 @@ from trnrt.kernels.ergo_gqa import (
     ergo_gqa_decode_torch_ref,
     ergo_gqa_rank_torch_ref,
     run_ergo_gqa_decode,
+    run_ergo_gqa_prefill,
     run_ergo_gqa_rank,
 )
 from trnrt.kernels.ergo_moe_mxfp4 import (
@@ -402,6 +403,23 @@ def test_nki_gqa_decode_kv_cache_parity(bsz: int, s_kv: int, is_local: bool):
 
     ref = ergo_gqa_decode_torch_ref(q, k_cache, v_cache, kv_lens, wo, is_local=is_local, window=512)
     sim = run_ergo_gqa_decode(q, k_cache, v_cache, kv_lens, wo, is_local=is_local, window=512, simulate=True)
+    assert _rel_l2(sim, ref) < 0.01
+
+
+@pytest.mark.parametrize("seq", [256, 512])
+def test_nki_gqa_prefill_global_parity(seq: int):
+    """Verify the chunked causal prefill kernel (S >= 128, global NoPE) against the exact torch ref."""
+    pytest.importorskip("nki")
+    torch.manual_seed(4321 + seq)
+    cfg = _tiny_cfg()
+    x = torch.randn(seq, cfg.hidden_size, dtype=torch.bfloat16)
+    wqkv = torch.randn(3 * cfg.head_dim, cfg.hidden_size, dtype=torch.bfloat16) * 0.05
+    wo = torch.randn(cfg.hidden_size, cfg.head_dim, dtype=torch.bfloat16) * 0.05
+    q_norm_w = torch.randn(cfg.head_dim, dtype=torch.float32)
+    k_norm_w = torch.randn(cfg.head_dim, dtype=torch.float32)
+
+    ref = ergo_gqa_rank_torch_ref(x, wqkv, wo, q_norm_w, k_norm_w, None, None, is_local=False)
+    sim = run_ergo_gqa_prefill(x, wqkv, wo, q_norm_w, k_norm_w, None, None, is_local=False, simulate=True)
     assert _rel_l2(sim, ref) < 0.01
 
 
