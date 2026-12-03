@@ -32,6 +32,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
   format has the `ergo` reasoning and tool-call parsers, and its tokenizer is built from `tokenizer.json` (encoding as
   transformers 5.25.1's ErgoTokenizer does on the released files). A family can give the engine its own tokenizer
   loader, and the server finds the reasoning block's start in the prompt by the served family's own tag.
+  `tools/ergo_chat.py` runs it on one `trn2.48xlarge` and answers chat prompts, one or several requests at once
+  ([docs/MODELS.md](docs/MODELS.md#running-ergo)).
 - The model family is chosen from `config.json`'s architecture (`trnrt/models/families.py`); a family's module is
   imported only when its architecture is named. The families share a single-stream decoder base
   (`trnrt/models/plain.py`).

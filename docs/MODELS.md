@@ -103,6 +103,31 @@ learned residual gate around every block. 1.1T parameters, 55B active; MXFP4 exp
 | Chat | `ergo` reasoning (`<ctrl1>` ... `<ctrl2>`, kept as written) and `ergo` tool calls (one JSON object per `<ctrl3>` ... `<ctrl4>` block); the release's chat template (`tests/fixtures/Ergo-chat_template.jinja`). The tokenizer is built from `tokenizer.json` by `load_tokenizer` (transformers 5.17.0 has no ErgoTokenizer), with the four tags non-special so the server's decode keeps them; on the released files it encodes exactly as transformers 5.25.1's ErgoTokenizer. The template reads no `reasoning_effort` (the model always reasons; `enable_thinking` false closes the block in the prompt), so one is refused |
 | Not yet | the template's `sanitize_control_tokens` (transformers 5.25: control tokens typed in user content are encoded as text, not as control tokens); the DSpark draft model; `global_attention_scale`; MXFP8 checkpoints; a window-sized KV cache for the sliding layers (they keep every position, masked); expert kernels (the experts are dense XLA einsums that read every local expert each step, the first thing to replace with a kernel that skips experts no row is routed to); a cache of the FP8 refit (every load refits the experts again); a serving preset (`--tp 64 --engines 1`) |
 
+### Running Ergo
+
+What has run is `tools/ergo_chat.py`: one engine of 64 ranks on a `trn2.48xlarge` through `LLMEngine`, batch 1, an
+8K context. On that instance, with the image built from `docker/` ([DEPLOY.md](DEPLOY.md), steps 1 and 2):
+
+```bash
+# the MXFP4 checkpoint (626 GB) on the instance's NVMe, at the revision the device run used
+hf download Amazon-FMR/Ergo --revision 746d7568105afa62f08e88f7632cef007897e1be --local-dir /models/Ergo
+sync && echo 1 | sudo tee /proc/sys/vm/drop_caches   # a page cache full of the download starves the runtime
+docker run --rm --privileged --network host --ipc=host \
+  -v /data/trnrt/cache:/cache -v /data/trnrt/nki:/var/tmp/nki-intermediate-cache -v /models/Ergo:/model:ro \
+  -e NEURON_LIBTORCH_CACHE_ROOT=/cache -e NEURON_LIBTORCH_ASSERT_CACHE_HIT=0 \
+  --entrypoint python trnrt tools/ergo_chat.py --model /model "What is the capital of France?"
+```
+
+- **Start-up.** Every start refits the MXFP4 experts to FP8, which takes tens of minutes at tp 64. The first start also
+  compiles the graphs into `/cache`; later starts with the same arguments reuse them.
+- **Several users.** `--users N` decodes N requests together (the prompts repeat to fill them) with a decode graph for
+  batch N. The KV pool, `--kv-gb` per rank, holds `kv-gb × 2^30 / 32 KiB` tokens over all requests: in bf16 at tp 64
+  each rank keeps one KV head for all 64 layers, and the sliding layers keep every position. The default 2 GiB holds
+  65,536 tokens (8 requests of 8K); 16 requests of 8K need `--kv-gb 4`, next to a rank's ~17 GiB of weights in its
+  24 GiB. Batches above 1 have not run on a device yet.
+- **HTTP.** `python -m trnrt serve` has not run Ergo on a device. Its defaults are GLM-5.3-Flash's (two engines of 32
+  ranks, an FP8 KV cache); Ergo needs one engine of 64 ranks (`--tp 64 --engines 1`) and sizes like the script's.
+
 ## Device paths not yet run
 
 Nothing below has run on Trainium2. Each is what a device bring-up of these models starts from.
