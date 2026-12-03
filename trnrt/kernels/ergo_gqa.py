@@ -429,7 +429,7 @@ if nki is not None:
         """
         S = q_in.shape[1]
         n_blk = S // KV_BLOCK
-        out = nl.ndarray((HEAD_DIM, S), dtype=nl.bfloat16, buffer=nl.shared_hbm)
+        out = nl.ndarray((S, HEAD_DIM), dtype=nl.bfloat16, buffer=nl.shared_hbm)
 
         q_sb = nl.ndarray((HEAD_DIM, KV_BLOCK), dtype=nl.bfloat16, buffer=nl.sbuf)
         k_sb = nl.ndarray((HEAD_DIM, KV_BLOCK), dtype=nl.bfloat16, buffer=nl.sbuf)
@@ -497,7 +497,7 @@ if nki is not None:
             nisa.reciprocal(dst=inv_l, data=l_sb)
             nisa.tensor_scalar(dst=acc_sb, data=acc_sb, op0=nl.multiply, operand0=inv_l)
             nisa.tensor_copy(dst=out_bf, src=acc_sb)
-            nisa.dma_copy(dst=out[:, qb * KV_BLOCK : (qb + 1) * KV_BLOCK], src=out_bf)
+            nisa.dma_copy(dst=out[qb * KV_BLOCK : (qb + 1) * KV_BLOCK, :], src=out_bf)
 
         return out
 
