@@ -132,6 +132,12 @@ def load_model(path: str, cfg: ModelConfig, dtype: torch.dtype, device: torch.de
     otherwise they are dequantized to `dtype` here. fp8_max: the device's largest finite e4m3.
     attn_tp / attn_group: the attention TP (DecoderForCausalLM; None = its default). mtp: build and load the
     checkpoint's multi-token-prediction layer (DecoderForCausalLM's mtp; cfg.mtp_layers must be set)."""
+    if cfg.architecture == "ergo":
+        from .ergo import ErgoConfig
+        from .ergo_serving import ErgoServingDecoder
+
+        return ErgoServingDecoder(path, ErgoConfig.from_json(os.path.join(path, "config.json")),
+                                  rank=tp_rank, tp_size=tp_size)
     cls = ARCHITECTURES.get(cfg.architecture)
     if cls is None:
         raise NotImplementedError(f"architecture {cfg.architecture} is not supported (have: {sorted(ARCHITECTURES)})")
