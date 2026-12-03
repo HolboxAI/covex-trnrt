@@ -59,10 +59,10 @@ def rank_decode_moe(moe_shard: dict, ffn_in: torch.Tensor, cfg: ErgoConfig):
         w_up = dequant_mxfp4(moe_shard["up_proj"][e], moe_shard["up_proj_scale"][e], dtype=torch.bfloat16)
         w_dn = dequant_mxfp4(moe_shard["down_proj"][e], moe_shard["down_proj_scale"][e], dtype=torch.bfloat16)
         act = F.relu(F.linear(ffn_in.to(torch.bfloat16), w_up).float()).square().to(torch.bfloat16)
-        routed[slot] = F.linear(act, w_dn)[0].float()
-    su = F.linear(ffn_in.to(torch.bfloat16), moe_shard["shared_up_proj"])
+        routed[slot] = F.linear(act, w_dn).float()
+    su = ffn_in.to(torch.bfloat16) @ moe_shard["shared_up_proj"]          # [H] @ [H, Is] = [Is]
     sa = F.relu(su.float()).square().to(torch.bfloat16)
-    shared = F.linear(sa, moe_shard["shared_down_proj"])[0].float()
+    shared = sa @ moe_shard["shared_down_proj"]                            # [Is] @ [Is, H] = [H]
     return routed, shared, w, idx
 
 
@@ -88,4 +88,31 @@ def decode_combine(attn_partial: torch.Tensor, routed_partial: torch.Tensor, sha
     routed_out = torch.sum(w[0].unsqueeze(-1) * routed_normed * exp_scales, dim=0)   # [H]
     shared_out = _rms(shared_partial, moe_shard["shared_norm"], cfg.rms_norm_eps)
     ffn_out = (routed_out + shared_out).to(torch.bfloat16)
+    return _residual_gate(ffn_out, h, norms["post_ffn_norm"], norms["post_ffn_residual"], cfg)
+
+
+def decode_step(attn_shard: dict, moe_shard: dict | None, dense_shard: dict | None, norms: dict,
+                x_last: torch.Tensor, position: int, k_cache: torch.Tensor, v_cache: torch.Tensor,
+                kv_len: int, layer_idx: int, cfg: ErgoConfig, reduce=lambda t: t) -> torch.Tensor:
+    """Full per-rank decode step for one token. x_last [H]; returns [H] FP32.
+    `reduce` is the TP AllReduce (identity for a single-rank reference)."""
+    is_local = cfg.is_local_layer(layer_idx)
+    attn_in = _rms(x_last, norms["attention_norm"], cfg.rms_norm_eps).to(torch.bfloat16)
+    attn_partial = rank_decode_attention(attn_shard, attn_in, position, k_cache, v_cache, kv_len, cfg, is_local)
+    attn_full = reduce(attn_partial)
+    h = _residual_gate(attn_full, x_last, norms["post_attention_norm"], norms["post_attention_residual"], cfg)
+    ffn_in = _rms(h, norms["ffn_norm"], cfg.rms_norm_eps).to(torch.bfloat16)
+    if moe_shard is not None:
+        routed, shared, w, idx = rank_decode_moe(moe_shard, ffn_in, cfg)
+        routed_full = reduce(routed)
+        shared_full = reduce(shared)
+        routed_normed = F.rms_norm(routed_full.float(), (cfg.hidden_size,), None, cfg.rms_norm_eps)
+        exp_scales = moe_shard["expert_output_norm_scale"][idx[0]].float()
+        routed_out = torch.sum(w[0].unsqueeze(-1) * routed_normed * exp_scales, dim=0)
+        shared_out = _rms(shared_full, moe_shard["shared_norm"], cfg.rms_norm_eps)
+        ffn_out = (routed_out + shared_out).to(torch.bfloat16)
+    else:
+        u = F.relu(F.linear(ffn_in, dense_shard["up"]).float()).square().to(torch.bfloat16)
+        ffn_partial = F.linear(u, dense_shard["down"]).float()
+        ffn_out = reduce(ffn_partial).to(torch.bfloat16)
     return _residual_gate(ffn_out, h, norms["post_ffn_norm"], norms["post_ffn_residual"], cfg)
