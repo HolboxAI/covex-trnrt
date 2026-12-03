@@ -222,6 +222,21 @@ def prefill_forward(embed: torch.Tensor, layers: list, final_norm: torch.Tensor,
     return F.linear(h.to(torch.bfloat16), head)
 
 
+def gather_kv(cache: torch.Tensor, block_table: torch.Tensor, context_lens: torch.Tensor,
+              page_size: int) -> torch.Tensor:
+    """Gather a contiguous [B, S, d] slice from a paged cache [slots, d].
+    Token i of sequence b lives at slot block_table[b, i//page_size]*page_size + i%page_size."""
+    B = block_table.shape[0]
+    S = int(context_lens.max().item())
+    d = cache.shape[-1]
+    i = torch.arange(S, device=cache.device)
+    pages = block_table[:, i // page_size]                     # [B, S]
+    slots = pages * page_size + (i % page_size)                # [B, S]
+    mask = i.unsqueeze(0) < context_lens.unsqueeze(1)          # [B, S]
+    slots = torch.where(mask, slots, torch.zeros_like(slots))
+    return cache[slots]                                        # [B, S, d]
+
+
 def decode_step(attn_shard: dict, moe_shard: dict | None, dense_shard: dict | None, norms: dict,
                 x_last: torch.Tensor, position: int, k_cache: torch.Tensor, v_cache: torch.Tensor,
                 kv_len: int, layer_idx: int, cfg: ErgoConfig, reduce=lambda t: t) -> torch.Tensor:
