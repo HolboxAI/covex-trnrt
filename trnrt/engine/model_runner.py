@@ -25,6 +25,7 @@ import torch
 from ..config import EngineConfig, ModelConfig, _pow2_ladder, pick_bucket, prefill_pages
 from . import iopool, start_lock
 from .kv_pool import NULL_PAGE
+from .perf import Timer, graph_timing
 from .request import Request
 from .scheduler import PENDING, ScheduledSeq
 
@@ -290,7 +291,8 @@ class LaunchBound:
             self._aliases = {k: e for k, e in self._aliases.items() if e[1] >= self.done and e[0]() is not None}
 
 
-def _piecewise(model, compile_, moe_group: int, prefill_moe_group: int, compile_verify=None):
+def _piecewise(model, compile_, moe_group: int, prefill_moe_group: int, compile_verify=None,
+               pieces: dict | None = None, timing: int = 0):
     """forward_decode compiled whole, forward_prefill as prep graph -> one graph per run of layers (shared by every
     run with the same kinds) -> post graph, with forward_prefill's signature, and, for a model that speculates,
     forward_extend (the verify call) compiled whole too, by compile_verify. Tables are chosen on the host exactly as
@@ -301,7 +303,10 @@ def _piecewise(model, compile_, moe_group: int, prefill_moe_group: int, compile_
     graph does not compile: neuronx-cc refuses a graph past 5M instructions (NCC_EBVF030).
 
     moe_group / prefill_moe_group: with the NKI MoE kernel (DecoderLayer.moe_blob), runs of up to that many layers of
-    any kind; without it every MoE layer is a run of its own (piecewise_groups)."""
+    any kind; without it every MoE layer is a run of its own (piecewise_groups).
+
+    pieces, timing: with timing >= 2 (TRNRT_GRAPH_TIMING, engine/perf.py) every prefill piece is waited for before and
+    after it runs and its seconds go to pieces[label] (a benchmark's breakdown; host side only, no graph changes)."""
     kinds: dict[tuple, object] = {}
     blob = any(getattr(l, "moe_blob", False) for l in model.layers)
 
@@ -323,22 +328,28 @@ def _piecewise(model, compile_, moe_group: int, prefill_moe_group: int, compile_
     seen: set = set()
     last: list = [None]
 
-    def run(fn, *args, **kw):
+    def run(fn, *args, _label: str | None = None, **kw):
         """Launch one piece. The FIRST launch of a piece at a given shape waits for everything
         before it and is waited for itself: when every graph came from the compile cache, the
         ranks ran ahead of each other and the first post graph failed on every rank with
         "replica group signature mismatch for group 0: likely caused by mismatched collectives
-        between peers"; a compile in the same process lines the ranks up behind its lock."""
+        between peers"; a compile in the same process lines the ranks up behind its lock.
+        _label: the piece's name for TRNRT_GRAPH_TIMING=2 (timed only when it is given and not first)."""
         key = (id(fn), tuple(tuple(x.shape) if isinstance(x, torch.Tensor) else x is None for x in args[:7]))
         first = key not in seen
-        if first and last[0] is not None and last[0].device.type == "neuron":
+        timed = timing >= 2 and pieces is not None and _label is not None and not first
+        if (first or timed) and last[0] is not None and last[0].device.type == "neuron":
             last[0].cpu()
+        t0 = time.perf_counter()
         out = fn(*args, **kw)
         t = out[0] if isinstance(out, tuple) else out
         if first:
             if t.device.type == "neuron":
                 t.cpu()
             seen.add(key)
+        elif timed and t.device.type == "neuron":
+            t.cpu()
+            pieces.setdefault(_label, Timer()).add(time.perf_counter() - t0)
         last[0] = t
         return out
 
@@ -348,13 +359,14 @@ def _piecewise(model, compile_, moe_group: int, prefill_moe_group: int, compile_
             return (h, *(attn[w][0] for w in windows))
         return f
 
-    def layers(h, positions, slot_mapping, biases, block_table, swa_table, state_slot=None):
+    def layers(h, positions, slot_mapping, biases, block_table, swa_table, state_slot=None, tag: str | None = None):
         table_w = swa_table if swa_table is not None else block_table
         bias_w = biases.get(model.window) if model.window is not None else None
         kw = {"state_slot": state_slot} if state_slot is not None else {}  # linear-attention layers
         outs = []
-        for fn, tensors in plan_p:
-            h = run(fn, h, positions, slot_mapping, block_table, biases[None], table_w, bias_w, *tensors, **kw)
+        for i, (fn, tensors) in enumerate(plan_p):
+            h = run(fn, h, positions, slot_mapping, block_table, biases[None], table_w, bias_w, *tensors,
+                    _label=None if tag is None else f"{tag}.layers{i:02d}", **kw)
             outs.append(h)
             if len(outs) > IN_FLIGHT and h.device.type == "neuron":
                 # libtorch_neuronx_lite has no synchronize; reading an earlier output back
@@ -378,12 +390,16 @@ def _piecewise(model, compile_, moe_group: int, prefill_moe_group: int, compile_
         a = sig.bind(*args)
         a.apply_defaults()
         a = a.arguments
+        tag = None
+        if timing >= 2 and pieces is not None:  # the call's rows and page bucket: prefill.C<rows>.P<pages>
+            tag = f"prefill.C{a['input_ids'].shape[-1]}.P{a['block_table'].shape[-1]}"
         h, *b = run(prep_p, a["input_ids"], a["positions"], a["block_table"], a["swa_table"], a["swa_first"],
-                    a["ngram_ids"])
+                    a["ngram_ids"], _label=None if tag is None else f"{tag}.prep")
         h = layers(h, a["positions"], a["slot_mapping"], dict(zip(windows, b)), a["block_table"], a["swa_table"],
-                   a["state_slot"])
+                   a["state_slot"], tag=tag)
         return with_h(run(post_p, h, a["last_index"], a["temperature"], a["top_p"], a["top_k"], a["min_p"], a["noise"],
-                          a["board"], a["write_slot"], a["bitmask"], a["penalties"], a["plp_targets"]), h)
+                          a["board"], a["write_slot"], a["bitmask"], a["penalties"], a["plp_targets"],
+                          _label=None if tag is None else f"{tag}.post"), h)
 
     extend = None
     if getattr(model, "mtp", None) is not None:  # the verify call as one graph (prep, every layer, post)
@@ -521,6 +537,12 @@ class ModelRunner:
         self.compile_seconds: dict[tuple, float] = {}
         self.exec_counts: dict[tuple, int] = {}  # graph executions by key (the neff execution count per graph)
         self.calls: dict[tuple, int] = defaultdict(int)
+        # engine/perf.py: the waits before host-cache copies (_settle), and with TRNRT_GRAPH_TIMING each graph call's and
+        # each prefill piece's device time. Host side only: no traced graph changes.
+        self.settle_timer = Timer()
+        self.graph_timing = graph_timing() if device.type == "neuron" else 0
+        self.graph_seconds: dict[tuple, Timer] = {}
+        self.piece_seconds: dict[str, Timer] = {}
         # meta: trnrt/compile/capture.py traces the device run's graphs on a host without NeuronCores, through
         # a backend that writes each graph's HLO into the compile cache instead of compiling it.
         if device.type in ("neuron", "meta"):
@@ -588,7 +610,8 @@ class ModelRunner:
             # 8 (SDK 2.32, bf16), the same trap as the one-row write in linear_attn._write_rows.
             self.copy_buckets = _pow2_ladder(4, max(4, ecfg.max_num_seqs))
         self._decode, self._prefill, self._extend = _piecewise(model, compile_, ecfg.piecewise_moe_group,
-                                                               ecfg.piecewise_prefill_moe_group, compile_verify)
+                                                               ecfg.piecewise_prefill_moe_group, compile_verify,
+                                                               pieces=self.piece_seconds, timing=self.graph_timing)
         self._hidden: dict[str, torch.Tensor] = {}  # a call's final hidden states, kept on the device for the MTP pass
         self._hidden_c: dict[str, int] = {}  # a prefill call's hidden stash -> that call's row bucket C
         self._hidden_sp: set[str] = set()  # hidden states holding only this rank's rows of a prefill chunk
@@ -787,6 +810,9 @@ class ModelRunner:
                 pool.note_args(args)
             first = key not in self.compile_seconds
             self.exec_counts[key] = self.exec_counts.get(key, 0) + 1
+            timed = bool(self.graph_timing) and not first and self.device.type == "neuron"
+            if timed and self._last_out is not None:  # TRNRT_GRAPH_TIMING: the queue empty first, so t times this call
+                self._last_out.cpu()
             t = time.perf_counter()
             wd = self.watchdog
             if wd is not None:
@@ -799,6 +825,9 @@ class ModelRunner:
         finally:
             if pool is not None:
                 pool.end(key, j, self.launch_bound)
+        if timed:
+            (out[0] if isinstance(out, tuple) else out).cpu()
+            self.graph_seconds.setdefault(key, Timer()).add(time.perf_counter() - t)
         if name in self._spec_fns:  # the small speculative graphs: every output stays on the device by name
             outs = out if isinstance(out, tuple) else (out,)
             for i, o in enumerate(outs):
@@ -1310,12 +1339,15 @@ class ModelRunner:
             self.tp_send(("kv_save", None, [slot, page]))
         self._kv_save(slot, page)
 
-    def kv_load(self, slot: int, page: int) -> None:
+    def kv_load(self, slot: int, page: int, settle: bool = True) -> None:
+        """settle=False: the caller checked that no call in flight touches `page` (Scheduler._restore under
+        TRNRT_RESTORE_OVERLAP), so the copy need not wait for them (_settle)."""
         if getattr(self, "_so", None) is not None:
             raise RuntimeError("the save-once host cache moves pages in batches only (host_cache_batch)")
+        extra = [] if settle else [False]  # the call and its broadcast exactly as before unless it skips the wait
         if self.tp_send is not None:
-            self.tp_send(("kv_load", None, [slot, page]))
-        self._kv_load(slot, page)
+            self.tp_send(("kv_load", None, [slot, page, *extra]))
+        self._kv_load(slot, page, *extra)
 
     def kv_drop(self, slot: int) -> None:
         if getattr(self, "_so", None) is not None:
@@ -1346,9 +1378,12 @@ class ModelRunner:
             self.tp_send(("kv_save_many", None, [list(slots), list(pages)]))
         self._kv_save_many(slots, pages)
 
-    def kv_load_many(self, slots: list[int], pages: list[int], tags: list[int] | None = None) -> None:
+    def kv_load_many(self, slots: list[int], pages: list[int], tags: list[int] | None = None,
+                     settle: bool = True) -> None:
         """kv_load of every (slot, page) pair in ONE broadcast, each cache written once per run of consecutive pages.
-        tags: under save-once, the tag each slot must carry (every rank checks it before copying)."""
+        tags: under save-once, the tag each slot must carry (every rank checks it before copying). settle: as kv_load's,
+        on every rank."""
+        extra = [] if settle else [False]  # the call and its broadcast exactly as before unless it skips the wait
         if getattr(self, "_so", None) is not None:
             if not slots:
                 return
@@ -1356,14 +1391,14 @@ class ModelRunner:
             gens = [self._so_gen[s] for s in slots]
             for s in slots:
                 self._so_load_seq[s] = self._so_seq
-            args = [list(slots), list(pages), gens, self._so_seq, None if tags is None else list(tags)]
+            args = [list(slots), list(pages), gens, self._so_seq, None if tags is None else list(tags), *extra]
             if self.tp_send is not None:
                 self.tp_send(("kv_load_many_so", None, args))
             self._kv_load_many_so(*args)
             return
         if self.tp_send is not None:
-            self.tp_send(("kv_load_many", None, [list(slots), list(pages)]))
-        self._kv_load_many(slots, pages)
+            self.tp_send(("kv_load_many", None, [list(slots), list(pages), *extra]))
+        self._kv_load_many(slots, pages, *extra)
 
     def _kv_save_many(self, slots: list[int], pages: list[int]) -> None:
         if not slots:
@@ -1375,10 +1410,11 @@ class ModelRunner:
             for k, j in enumerate(idx):  # each slot its own copy, so it frees on its own (clone: not a view of the run)
                 self._host_kv[slots[j]] = [h[k * lps:(k + 1) * lps].clone() for h in hosts]
 
-    def _kv_load_many(self, slots: list[int], pages: list[int]) -> None:
+    def _kv_load_many(self, slots: list[int], pages: list[int], settle: bool = True) -> None:
         if not slots:
             return
-        self._settle()  # as _kv_load: once for the whole batch
+        if settle:
+            self._settle()  # as _kv_load: once for the whole batch
         caches, lps = self._paged_caches(), self.lps
         for lo, n, idx in page_runs(pages):
             sl = slice(lo * lps, (lo + n) * lps)
@@ -1473,7 +1509,7 @@ class ModelRunner:
         st.board.mark(st.rank, seq)
 
     def _kv_load_many_so(self, slots: list[int], pages: list[int], gens: list[int], seq: int,
-                         tags: list[int] | None = None) -> None:
+                         tags: list[int] | None = None, settle: bool = True) -> None:
         st, caches, lps, stats = self._so, self._paged_caches(), self.lps, self._so_stats
         t0 = time.perf_counter()
         for s, g in zip(slots, gens):
@@ -1483,7 +1519,8 @@ class ModelRunner:
             for s, t in zip(slots, tags):
                 st.check_tag(s, t)  # the slot holds the page the host cache looked it up as, before a byte is copied
             stats["tag_checked"] += len(slots)
-        self._settle()
+        if settle:
+            self._settle()
         views = {s: st.views(s) for s in slots}
         for lo, n, idx in page_runs(pages):
             sl = slice(lo * lps, (lo + n) * lps)
@@ -1511,13 +1548,18 @@ class ModelRunner:
         call that writes that slot was overwritten by the call's write in 200 of 200 tries (SDK 2.32). The host cache's
         restores are such copies, issued while an overlapped step may still be in flight (its last write of a finished
         request's freed tail page, which a restore can be given). Calls run in submission order, so reading the last
-        one's output back waits for all of them; clearing it keeps a batch of restores to one wait."""
+        one's output back waits for all of them; clearing it keeps a batch of restores to one wait.
+        A copy whose rows no call in flight touches needs no wait: the caches are written in place, at the rows each
+        call is given (Scheduler._restore checks that under TRNRT_RESTORE_OVERLAP and passes settle=False)."""
         out, self._last_out = self._last_out, None
         if out is not None and self.device.type == "neuron":
+            t = time.perf_counter()
             out.cpu()
+            self.settle_timer.add(time.perf_counter() - t)
 
-    def _kv_load(self, slot: int, page: int) -> None:
-        self._settle()
+    def _kv_load(self, slot: int, page: int, settle: bool = True) -> None:
+        if settle:
+            self._settle()
         sl = slice(page * self.lps, (page + 1) * self.lps)
         for h, c in zip(self._host_kv[slot], self._paged_caches()):
             c[sl].copy_(h)
@@ -1531,10 +1573,12 @@ class ModelRunner:
             self.tp_send(("state_save", None, [slot, row]))
         self._state_save(slot, row)
 
-    def state_load(self, slot: int, row: int) -> None:
+    def state_load(self, slot: int, row: int, settle: bool = True) -> None:
+        """settle: as kv_load's, for the state row."""
+        extra = [] if settle else [False]  # the call and its broadcast exactly as before unless it skips the wait
         if self.tp_send is not None:
-            self.tp_send(("state_load", None, [slot, row]))
-        self._state_load(slot, row)
+            self.tp_send(("state_load", None, [slot, row, *extra]))
+        self._state_load(slot, row, *extra)
 
     def state_drop(self, slot: int) -> None:
         if self.tp_send is not None:
@@ -1544,8 +1588,9 @@ class ModelRunner:
     def _state_save(self, slot: int, row: int) -> None:
         self._host_ckpt[slot] = [p[row].to("cpu", copy=True) for p in self.state.pools()]
 
-    def _state_load(self, slot: int, row: int) -> None:
-        self._settle()  # as _kv_load
+    def _state_load(self, slot: int, row: int, settle: bool = True) -> None:
+        if settle:
+            self._settle()  # as _kv_load
         for h, p in zip(self._host_ckpt[slot], [p[row] for p in self.state.pools()]):
             p.copy_(h)
 

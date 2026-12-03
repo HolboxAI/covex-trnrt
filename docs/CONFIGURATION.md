@@ -59,6 +59,14 @@ still wins over the build.
 The seats, the bucket ladders, the pool sizes, the page size and the kernel routes are graph shapes: changing any of
 them needs a new capture. `python -m trnrt engine` runs one engine without the router.
 
+Long contexts: a 4,096-row prefill chunk at a context of 256K to 512K tokens runs in the 4,096-page bucket (1M tokens),
+and DSA's selection scans every pool of the bucket. `--prefill-page-buckets 1024,2048,4096 --prefill-page-min-rows
+4096` gives those chunks a 2,048-page bucket: on the throughput build, such a chunk takes 613.6 ms instead of 649.5 ms
+(-5.5%) and a cold 720,000-token prompt 109.7 s instead of 112.0 s (-2.1%). But the raised `--prefill-page-min-rows`
+also sends every 2,048-row call to the 4,096-page bucket instead of the 1,024-page one, and in a one-hour same-box
+AgentX c32 A/B the two effects cancelled (no gain). Adding the 3,072-page bucket as well does not fit the throughput
+build's device memory. Not a build's default.
+
 ## The host cache
 
 Host memory under the prefix cache holds the KV pages and linear-attention state checkpoints the device evicts, and a
@@ -193,6 +201,8 @@ Set them on the server's container (`docker run -e NAME=value ...`); its engines
 | `TRNRT_TP_SHM` | on | each engine's rank 0 hands every graph call to its other ranks through a shared-memory segment; `0` sends them over gloo (TCP) instead, as happens anyway, with a warning, when /dev/shm is unusable |
 | `TRNRT_TP_SHM_BYTES` | 67108864 (64 MiB) | that segment's size, one segment per engine in /dev/shm; a larger call goes over gloo |
 | `TRNRT_SPEC_SYNTH_AL` | unset | the benchmark mode's mean acceptance length when `--spec-synth-al` is not given ([AGENTX.md](AGENTX.md#benchmark-mode)); needs the latency build |
+| `TRNRT_RESTORE_OVERLAP` | unset | `1`: a host-cache restore whose device pages and state row the step in flight does not touch copies without first waiting for that step, so the device keeps working through the copy (`trnrt/engine/perf.py`); one that could touch them waits as before. Host only: no graph changes |
+| `TRNRT_GRAPH_TIMING` | unset | benchmarks only: `1` waits for every graph call before and after it runs and records its device time; `2` also each prefill piece's (prep, every run of layers, post). Both show in `/v1/stats` under `gauges.perf`, beside the always-on step, schedule, launch, drain, restore and offload times. The waits serialize host and device, so never measure a curve with it |
 | `TRNRT_DMA_HW` | `1` under every build | `1`: the kernels' static DMA helpers issue their DMAs in hardware DGE. The kernels read it when they are imported (some bind the helper by name, and every kernel folds its source into its key then), so it is an environment variable, not a flag. `trnrt engine`, `trnrt serve` and `trnrt compile capture` set it before they import the kernels, and a value already in the environment wins. Any other entry point has to set it itself. It changes the compiled graphs, so capture with the value you serve with |
 | `TRNRT_NUMA_PIN_OPTIONAL` | unset | every rank runs on its NeuronCore's NUMA node, and an engine refuses to start when the device listing fails or its launch CPU set holds no CPU of some device's node; `1`: start anyway, the ranks it cannot pin running as launched, with a warning |
 | `TRNRT_SKIP_DEVICE_CHECK` | unset | `1`: start without checking that the engine's Neuron devices are free |

@@ -1962,6 +1962,9 @@ def build_app(
             prod=loop_.prodlog.status() if loop_.prodlog is not None else {"on": False},
             stats_errors=loop_.stats_errors,
         )
+        perf = getattr(engine, "perf", None)  # engine/perf.py: where the engine's wall time goes
+        if perf is not None:
+            gauges["perf"] = perf.snapshot(getattr(engine, "runner", None))
         return gauges
 
     @app.get("/v1/stats")

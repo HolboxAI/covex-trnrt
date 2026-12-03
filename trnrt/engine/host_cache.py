@@ -135,8 +135,12 @@ class HostTier:
                 return j, slot
         return None
 
-    def load_ckpt(self, slot: int, row: int) -> None:
-        self.runner.state_load(slot, row)
+    def load_ckpt(self, slot: int, row: int, settle: bool = True) -> None:
+        """settle=False: no call in flight touches `row` (ModelRunner.state_load)."""
+        if settle:
+            self.runner.state_load(slot, row)
+        else:
+            self.runner.state_load(slot, row, settle=False)
         self.ckpts_restored += 1
 
     def _flush(self, pend: list[tuple[int, int]]) -> None:
@@ -209,16 +213,18 @@ class HostTier:
         self.pinned.update(slots)
         return slots
 
-    def load(self, slots: list[int], pages: list[int]) -> None:
+    def load(self, slots: list[int], pages: list[int], settle: bool = True) -> None:
+        """settle=False: no call in flight touches `pages` (ModelRunner.kv_load_many), so the copies need not wait."""
+        nowait = {} if settle else {"settle": False}
         if self.batch:
             if slots:
                 self.runner.kv_load_many(
-                    list(slots), list(pages[: len(slots)]), **self._tags(list(slots), restore=True)
+                    list(slots), list(pages[: len(slots)]), **self._tags(list(slots), restore=True), **nowait
                 )
                 self.restore_runs += page_run_count(pages[: len(slots)])
         else:
             for slot, page in zip(slots, pages):
-                self.runner.kv_load(slot, page)
+                self.runner.kv_load(slot, page, **nowait)
             self.restore_runs += len(slots)
         self.restores += bool(slots)
         self.restored += len(slots)

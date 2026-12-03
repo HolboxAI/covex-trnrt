@@ -303,6 +303,12 @@ class Scheduler:
         self.on_preempt: Callable[[Request], None] | None = None
         # Set by an overlapping engine while a launched step's results are unread.
         self.in_flight = False
+        # TRNRT_RESTORE_OVERLAP (engine/perf.py), set by the engine: a host-cache restore whose device pages and state
+        # row the step in flight does not touch copies without waiting for that step (_overlap_ok). inflight_touch:
+        # (pages, state rows) of the step in flight, set by the engine when it launches one.
+        self.restore_overlap = False
+        self.inflight_touch: tuple[set[int], set[int]] | None = None
+        self.perf = None  # engine/perf.Perf: the restores' counters, when the engine keeps them
         self.waiting: deque[Request] = deque()
         self.running: list[Request] = []  # admission order, oldest first
         self.num_preemptions = 0
@@ -875,6 +881,8 @@ class Scheduler:
         slots = slots[:keep]
         if ck is None:
             return match, kv_pages
+        t0 = time.perf_counter()
+        perf = self.perf
         self.radix.lock(full.node)
         try:
             if slots:
@@ -884,7 +892,9 @@ class Scheduler:
                 if pages is None:
                     host.unpin(slots)
                     return match, kv_pages
-                host.load(slots, pages)
+                host.load(slots, pages, settle=not self._overlap_ok(pages=pages))
+                if perf is not None:
+                    perf.restore_pages += len(slots)
                 n = kv_pages + len(slots)
                 res = self.radix.insert(ids[: n * ps], list(full.pages) + pages)
                 for mine, tree in zip(pages, res.pages[kv_pages:]):
@@ -892,12 +902,35 @@ class Scheduler:
                         self.pool.free([mine])
             row = self._alloc_ckpt()
             if row is not None:
-                host.load_ckpt(ck[1], row)
+                host.load_ckpt(ck[1], row, settle=not self._overlap_ok(rows=(row,)))
+                if perf is not None:
+                    perf.restore_ckpts += 1
                 if not self.radix.attach_checkpoint(ids, ck[0], row):
                     self.states.free_ckpt(row)
         finally:
             self.radix.unlock(full.node)
+            if perf is not None:
+                perf.restore.add(time.perf_counter() - t0)
         return self.radix.match_checkpoint(ids, max_pages=limit)
+
+    def _overlap_ok(self, pages=(), rows=()) -> bool:
+        """Whether a host-cache copy into these device pages and state rows may skip ModelRunner._settle, the wait for
+        every call in flight. The caches are written in place at the rows each call is given, so a copy can only race a
+        call in flight that touches the same rows: a finished request's blind row writing its freed tail page, a
+        checkpoint copy reading a row an eviction gave back, and so on. Under TRNRT_RESTORE_OVERLAP it skips the wait when
+        a step is in flight and its touched pages and rows (inflight_touch, every page of every request it runs and every
+        state row it names) are disjoint from these; otherwise (overlap off, no step in flight, no record) it waits as
+        before. Counts the decision in perf."""
+        if not self.restore_overlap or not self.in_flight or self.inflight_touch is None:
+            return False
+        tp, tr = self.inflight_touch
+        ok = tp.isdisjoint(pages) and tr.isdisjoint(rows)
+        if self.perf is not None:
+            if ok:
+                self.perf.restore_overlapped += 1
+            else:
+                self.perf.restore_conflicts += 1
+        return ok
 
     # -- release ------------------------------------------------------------------
 
