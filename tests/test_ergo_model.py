@@ -188,6 +188,36 @@ def test_mxfp4_experts_load_exactly(tiny, keep_fp8):
     else:
         assert layer.w_up.dtype == torch.float32 and layer.w_up_scale is None
     assert torch.equal(_run(model, ids), want)
+    assert model.refit_stats.get("rounded", 0) == 0  # these rows span at most 5 binades: every value lands exactly
+
+
+def test_rows_spanning_more_than_13_binades_round_only_their_smallest_values(tiny, tmp_path):
+    """Released Ergo has expert rows whose 32-blocks span more than 13 binades (layers 5, 61 and 62's down_proj); as FP8
+    with one scale per row their smallest values fall between e4m3's subnormal steps. They round there, by at most
+    2^-10 / 120 ~ 8.1e-6 of the row's largest value, and nothing else changes: here one block of one row is 2^-24 below
+    the rest, its values rounded, and the logits move by under 1e-5."""
+    c, w, _, _ = tiny
+    w = dict(w)
+    up = w["layers.1.feed_forward.up_proj"].clone()  # [E, in, out]
+    up[0, :32, 0] *= 2.0**-24  # expert 0, output row 0, the first 32-block of its inputs
+    w["layers.1.feed_forward.up_proj"] = up
+    exact = U.save(str(tmp_path / "exact"), c, w)
+    mx = U.save(str(tmp_path / "mx"), c, w, quant="mxfp4")
+    ids = _ids(16)
+    want = _run(U.ours(exact), ids)
+    model = U.ours(mx, keep_fp8=True)
+    st = model.refit_stats
+    assert 0 < st["rounded"] <= 32 and st["max_rel"] <= 2.0**-10 / 120
+    assert (_run(model, ids) - want).abs().max() < 1e-5
+    assert torch.equal(_run(U.ours(mx, keep_fp8=False), ids), want)  # decoded without the refit: exact
+
+
+def test_the_refit_refuses_values_that_are_not_mxfp4():
+    from trnrt.models.ergo import refit_rows
+
+    w = torch.randn(4, 64, generator=torch.Generator().manual_seed(0))  # 24 significant bits: not e2m1 values
+    with pytest.raises(ValueError, match="not MXFP4"):
+        refit_rows(w, 240.0, name="x")
 
 
 def test_rotary_tables_hold_the_phase_at_long_positions():

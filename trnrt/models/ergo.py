@@ -25,7 +25,9 @@ Where this differs from the reference, and why:
   joined by the angle-sum formulas in fp32: within ~1e-7 of the reference's values at every position.
 - Expert weights. MXFP4 experts (e2m1 values, one e8m0 scale per 32 inputs) are decoded exactly and, when the engine
   keeps quantized weights (keep_fp8, a NeuronCore), re-encoded as FP8 with one power-of-two scale per output row
-  (models/dsv41_mxfp4.py refit_fp8, exact or refused). Both forms dequantize to exactly the weights the reference reads.
+  (refit_rows). That is exact for every row whose blocks span at most 13 binades; in the release's rows that span more,
+  the values more than 2^13 below the row's largest round to e4m3's finest step, at most ~8e-6 of the row's largest
+  value (measured on the release: see refit_rows). Decoded without keep_fp8 they are exactly the reference's weights.
 - Summation order. The routed experts' outputs are summed per rank and then over the ranks, in fp32.
 
 Parallelism over tp ranks (models/plain.py's Megatron layout): the query heads split over the ranks; the KV heads split
@@ -476,18 +478,46 @@ def _experts(ck, name: str, es: slice, quant: str | None) -> torch.Tensor:
     return ck.get(name, es).float().transpose(1, 2)
 
 
-def _put_experts(param, scale, w: torch.Tensor, fp8_max: float, name: str) -> None:
-    """Experts fp32 [El, out, in] into the layer: FP8 with one power-of-two scale per row (exact, or refused), or the
-    parameter's dtype."""
+# e4m3's smallest normal magnitude: below it the grid is 2^-9 steps (subnormals), the only place an MXFP4 value
+# (two significant bits) can fail to land exactly after a power-of-two rescale.
+E4M3_MIN_NORMAL = 2.0**-6
+
+
+def refit_rows(w: torch.Tensor, fp8_max: float, name: str = "") -> tuple[torch.Tensor, torch.Tensor, int, float]:
+    """MXFP4 values w fp32 [N, K] as e4m3 with one power-of-two scale per row (the smallest that keeps the row's largest
+    |value| <= fp8_max): (values, scale [N, 1], values not exact, the largest error over its row's largest |value|).
+
+    Every MXFP4 value (two significant bits) is exact in e4m3's normal range. A row whose 32-blocks span more than 13
+    binades has values in e4m3's subnormal range that fall between its 2^-9 steps (released Ergo has such rows in some
+    experts, e.g. layer 5's and 62's down_proj); they round to the nearest step, an error of at most 2^-10 x scale, and
+    the row's largest value is above fp8_max / 2 x scale, so at most 2^-10 / 120 ~ 8e-6 of it (bf16 itself rounds at
+    2^-9 relative). An inexact value in the normal range means the data is not MXFP4: refused."""
+    amax = w.abs().amax(dim=-1, keepdim=True)
+    amax = torch.where(amax > 0, amax, torch.full_like(amax, 2.0**-100))  # an all-zero row: any scale will do
+    scale = torch.exp2(torch.ceil(torch.log2(amax / fp8_max)))
+    x = w / scale
+    q = x.to(torch.float8_e4m3fn)
+    bad = q.float() != x
+    n_bad = int(bad.sum())
+    if n_bad and bool((bad & (x.abs() >= E4M3_MIN_NORMAL)).any()):
+        raise ValueError(f"{name}: inexact in e4m3's normal range: not MXFP4 values")
+    rel = float(((q.float() - x).abs() * scale / amax).max()) if n_bad else 0.0
+    return q, scale, n_bad, rel
+
+
+def _put_experts(param, scale, w: torch.Tensor, fp8_max: float, name: str, stats: dict) -> None:
+    """Experts fp32 [El, out, in] into the layer: FP8 with one power-of-two scale per row (refit_rows), or the
+    parameter's dtype. stats gathers the refit's rounded values and its worst relative error."""
     if scale is None:
         param.data.copy_(w.to(param.dtype))
         return
-    from .dsv41_mxfp4 import refit_fp8
-
     for e in range(w.shape[0]):
-        q, s = refit_fp8(w[e], dim=-1, fp8_max=fp8_max, name=f"{name}[{e}]")
+        q, s, n_bad, rel = refit_rows(w[e], fp8_max, name=f"{name}[{e}]")
         param.data[e].copy_(q)
         scale.data[e].copy_(s)
+        stats["values"] = stats.get("values", 0) + q.numel()
+        stats["rounded"] = stats.get("rounded", 0) + n_bad
+        stats["max_rel"] = max(stats.get("max_rel", 0.0), rel)
 
 
 def _load_layer(model: ErgoForCausalLM, layer: ErgoLayer, ck, i: int, fp8_max: float) -> None:
@@ -534,8 +564,9 @@ def _load_layer(model: ErgoForCausalLM, layer: ErgoLayer, ck, i: int, fp8_max: f
     es = slice(r * El, (r + 1) * El)
     layer.ep_ids.data.copy_(torch.arange(es.start, es.stop, dtype=torch.int64))
     q = cfg.expert_quant  # type: ignore[attr-defined]
-    _put_experts(layer.w_up, layer.w_up_scale, _experts(ck, f + "up_proj", es, q), fp8_max, f"{f}up_proj")
-    _put_experts(layer.w_down, layer.w_down_scale, _experts(ck, f + "down_proj", es, q), fp8_max, f"{f}down_proj")
+    st = model.refit_stats
+    _put_experts(layer.w_up, layer.w_up_scale, _experts(ck, f + "up_proj", es, q), fp8_max, f"{f}up_proj", st)
+    _put_experts(layer.w_down, layer.w_down_scale, _experts(ck, f + "down_proj", es, q), fp8_max, f"{f}down_proj", st)
     layer.expert_norm.data.copy_(ck.get(f + "expert_output_norm.scale", es).float())
     isl = part(cfg.shared_intermediate_size, r, n)  # type: ignore[attr-defined]
     layer.shared_up.data.copy_(ck.get(f + "shared_up_proj", None, isl).T.to(dt))  # stored [H in, Is out]
@@ -565,6 +596,7 @@ def load_model(path: str, cfg: ErgoConfig, dtype: torch.dtype, device: torch.dev
         param.data.zero_()
         param.data[: stop - start].copy_(ck.get(name, slice(start, stop)).to(param.dtype))
 
+    model.refit_stats = {}  # the experts' FP8 refit: values, rounded values, worst relative error (refit_rows)
     done = L._materialize(model, device)
     put_vocab(model.embed, "tok_embeddings.weight")
     model.norm.data.copy_(ck.get("norm.weight").float())
@@ -584,6 +616,13 @@ def load_model(path: str, cfg: ErgoConfig, dtype: torch.dtype, device: torch.dev
     stray = [n for n, t in [*model.named_parameters(), *model.named_buffers()] if t.device != device]
     if stray:
         raise RuntimeError(f"{len(stray)} tensors not on {device} after loading, e.g. {stray[:3]}")
+    st = model.refit_stats
+    if st.get("rounded") and tp_rank == 0:
+        import logging
+
+        logging.getLogger(__name__).info(
+            "rank 0's experts as FP8: %d of %d values rounded in e4m3's subnormal range (worst error %.2e of its row's "
+            "largest value)", st["rounded"], st["values"], st["max_rel"])
     return model.eval()
 
 
