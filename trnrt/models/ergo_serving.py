@@ -19,7 +19,9 @@ from torch import nn
 
 from .ergo import ErgoConfig
 from .ergo_loader import load_rank
-from .ergo_rank_decode import decode_forward, prefill_forward, serving_decode_step, prefill_step, HEAD_DIM
+from .ergo_rank_decode import (decode_forward, prefill_forward, serving_decode_step, prefill_step,
+                               gather_kv, rank_decode_attention, rank_decode_moe, _residual_gate,
+                               _rope_table, HEAD_DIM)
 
 
 class ErgoServingDecoder(nn.Module):
@@ -115,5 +117,59 @@ class ErgoServingDecoder(nn.Module):
             x = prefill_step(layer["attn"], layer["moe"], layer["dense"], layer["norms"], x, positions,
                              k_caches[i], v_caches[i], slot_start, i, self.cfg, reduce)
             x = x.to(self.dtype)
+        h = F.rms_norm(x.float(), (self.cfg.hidden_size,), self.norm.float(), self.cfg.rms_norm_eps)
+        return F.linear(h.to(self.dtype), self.head)
+
+    def forward_decode_paged(self, input_ids, positions, block_table, context_lens, slot_mapping,
+                             k_caches, v_caches, reduce=lambda t: t):
+        """Decode one token per sequence (B=1 reference) from the engine's paged cache.
+        Returns logits [V]. Gathers the previous tokens' K/V (gather_kv), stores the new K/V at
+        slot_mapping, then attends over the full context."""
+        x = F.embedding(input_ids, self.embed.weight)[0]                       # [H]
+        prev_lens = (context_lens - 1).clamp(min=0)
+        for i, layer in enumerate(self.layers):
+            is_local = self.cfg.is_local_layer(i)
+            attn_in = F.rms_norm(x.float(), (self.cfg.hidden_size,),
+                                  layer["norms"]["attention_norm"].float(), self.cfg.rms_norm_eps).to(self.dtype)
+            k_prev = gather_kv(k_caches[i], block_table, prev_lens, self.page_size)[0]   # [S_prev, 128]
+            v_prev = gather_kv(v_caches[i], block_table, prev_lens, self.page_size)[0]
+            qkv = F.linear(attn_in, layer["attn"]["wqkv"])                     # [3*d]
+            q, k, v = qkv.split((HEAD_DIM, HEAD_DIM, HEAD_DIM))
+            q = F.rms_norm(q.float(), (HEAD_DIM,), layer["attn"]["q_norm"].float(), self.cfg.rms_norm_eps).to(self.dtype)
+            k = F.rms_norm(k.float(), (HEAD_DIM,), layer["attn"]["k_norm"].float(), self.cfg.rms_norm_eps).to(self.dtype)
+            if is_local:
+                from .ergo_rank_decode import _rope_table
+                cos, sin = _rope_table(int(positions.item()), self.cfg)
+                from .ergo import apply_gptj_rope
+                q = apply_gptj_rope(q.view(1, 1, HEAD_DIM), cos, sin).view(HEAD_DIM)
+                k = apply_gptj_rope(k.view(1, 1, HEAD_DIM), cos, sin).view(HEAD_DIM)
+            k_caches[i][slot_mapping] = k
+            v_caches[i][slot_mapping] = v
+            k_all = torch.cat([k_prev, k.unsqueeze(0)], dim=0).unsqueeze(0)    # [1, S, 128]
+            v_all = torch.cat([v_prev, v.unsqueeze(0)], dim=0).unsqueeze(0)
+            from .ergo_rank_decode import rank_decode_attention
+            attn_partial = rank_decode_attention(layer["attn"], attn_in, int(positions.item()),
+                                                 k_all[0], v_all[0], int(context_lens.item()), self.cfg, is_local)
+            attn_full = reduce(attn_partial)
+            h = _residual_gate(attn_full, x, layer["norms"]["post_attention_norm"],
+                               layer["norms"]["post_attention_residual"], self.cfg)
+            ffn_in = F.rms_norm(h.float(), (self.cfg.hidden_size,), layer["norms"]["ffn_norm"].float(),
+                                self.cfg.rms_norm_eps).to(self.dtype)
+            if layer["moe"] is not None:
+                routed, shared, w, idx = rank_decode_moe(layer["moe"], ffn_in, self.cfg)
+                routed_full = reduce(routed)
+                shared_full = reduce(shared)
+                routed_normed = F.rms_norm(routed_full.float(), (self.cfg.hidden_size,), None, self.cfg.rms_norm_eps)
+                exp_scales = layer["moe"]["expert_output_norm_scale"][idx[0]].float()
+                routed_out = torch.sum(w[0].unsqueeze(-1) * routed_normed * exp_scales, dim=0)
+                shared_out = F.rms_norm(shared_full.float(), (self.cfg.hidden_size,),
+                                        layer["moe"]["shared_norm"].float(), self.cfg.rms_norm_eps)
+                ffn_out = (routed_out + shared_out).to(self.dtype)
+            else:
+                u = F.relu(F.linear(ffn_in, layer["dense"]["up"]).float()).square().to(self.dtype)
+                ffn_partial = F.linear(u, layer["dense"]["down"]).float()
+                ffn_out = reduce(ffn_partial).to(self.dtype)
+            x = _residual_gate(ffn_out, h, layer["norms"]["post_ffn_norm"],
+                               layer["norms"]["post_ffn_residual"], self.cfg)
         h = F.rms_norm(x.float(), (self.cfg.hidden_size,), self.norm.float(), self.cfg.rms_norm_eps)
         return F.linear(h.to(self.dtype), self.head)
