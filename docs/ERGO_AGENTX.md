@@ -11,7 +11,7 @@ tokens/sec/user and millions of tokens per dollar), building on branch `feat/erg
 | 0 | Verify the model definition and MXFP4 layout against the real checkpoint | ✅ Done (2026-12-02) | config, tensor layout, key-set, HBM below |
 | 1 | Reproduce Gate 2 on a `trn2.48xlarge`: toolchain and kernels on device | ✅ Done (2026-12-02) | 18 tests pass; timings within ~0–4% of docs; routing exact |
 | 2 | Load the real checkpoint, convert to packed MXFP4, validate numerics against the vLLM Ergo image | ✅ Done (loader + dequant + forward) | 1275 tensors match; dequant finite; forward finite; vLLM cross-check needs GPU |
-| 3 | Finish the missing kernels (attention prefill, dense layer, embeddings, RMSNorm, LM head, sampler) and the full 64-layer graph | 🟡 In progress | reference model + full graph on CPU; NKI kernels blocked on device |
+| 3 | Finish the missing kernels (attention prefill, dense layer, embeddings, RMSNorm, LM head, sampler) and the full 64-layer graph | 🟡 In progress | prefill attention done; dense/embeddings/LM-head/sampler + full graph remain |
 | 4 | Adapt the engine to Ergo TP=64/16-chip (batching, scheduler, OpenAI API, 1M-token KV cache) | ⬜ Pending | |
 | 5 | Serve, sweep AgentX concurrency, plot tok/s vs tok/s/user, open the PR | ⬜ Pending | |
 
@@ -66,8 +66,11 @@ SDK 2.33.1 host):
   reference logits exactly. This is the golden torch reference the NKI kernels are checked against.
   Top-level dtypes verified against shard 1 of the checkpoint: `tok_embeddings.weight` F32, `norm.weight`
   F32, `output.weight` BF16 (the embeddings are F32, not BF16, so the HBM estimate counts 4+2 bytes).
-- **Blocked on device.** The NKI kernels the serving path needs (attention prefill, dense layer,
-  sampler) and compiling the full 64-layer graph require the `nki` simulator or a `trn2` spot host.
+- **Prefill attention (device).** `ergo_gqa_prefill_global_kernel` in `trnrt/kernels/ergo_gqa.py`:
+  chunked causal prefill for S >= 128 (flash-attention-style online softmax over 128-token blocks, no
+  [S,S] score matrix). Tested via `nki.simulate` against the rank reference: rel_l2 ~0.001 at S = 128/256/512.
+- **Blocked on device.** The remaining serving kernels (windowed/local prefill, dense layer, embeddings,
+  RMSNorm, LM head, sampler) and composing the full 64-layer graph.
 
 ## Blockers
 
