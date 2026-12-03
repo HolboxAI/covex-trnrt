@@ -91,6 +91,61 @@ def decode_combine(attn_partial: torch.Tensor, routed_partial: torch.Tensor, sha
     return _residual_gate(ffn_out, h, norms["post_ffn_norm"], norms["post_ffn_residual"], cfg)
 
 
+def rank_decode_kv(attn_shard: dict, attn_in: torch.Tensor, position: int, cfg: ErgoConfig,
+                   is_local: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    """This rank's normed+rotated K and raw V for the new token (for the KV-cache store)."""
+    qkv = F.linear(attn_in.to(torch.bfloat16), attn_shard["wqkv"])
+    _, k, v = qkv.split((HEAD_DIM, HEAD_DIM, HEAD_DIM))
+    k = _rms(k, attn_shard["k_norm"], cfg.rms_norm_eps).to(torch.bfloat16)
+    if is_local:
+        cos, sin = _rope_table(position, cfg)
+        k = apply_gptj_rope(k.view(1, 1, HEAD_DIM), cos, sin).view(HEAD_DIM)
+    return k, v
+
+
+def serving_decode_step(attn_shard: dict, moe_shard: dict | None, dense_shard: dict | None, norms: dict,
+                        x_last: torch.Tensor, position: int, k_cache: torch.Tensor, v_cache: torch.Tensor,
+                        slot: int, kv_len: int, layer_idx: int, cfg: ErgoConfig,
+                        reduce=lambda t: t) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Full per-rank decode step WITH the KV-cache store. x_last [H] -> (out [H], k_new [128], v_new [128]).
+    `reduce` is the TP AllReduce. The caller writes (k_new, v_new) into the cache at `slot`; here they
+    are stored into k_cache/v_cache in-place at `slot` so the attention sees them."""
+    is_local = cfg.is_local_layer(layer_idx)
+    attn_in = _rms(x_last, norms["attention_norm"], cfg.rms_norm_eps).to(torch.bfloat16)
+    qkv = F.linear(attn_in, attn_shard["wqkv"])
+    q, k, v = qkv.split((HEAD_DIM, HEAD_DIM, HEAD_DIM))
+    q = _rms(q, attn_shard["q_norm"], cfg.rms_norm_eps).to(torch.bfloat16)
+    k = _rms(k, attn_shard["k_norm"], cfg.rms_norm_eps).to(torch.bfloat16)
+    if is_local:
+        cos, sin = _rope_table(position, cfg)
+        q = apply_gptj_rope(q.view(1, 1, HEAD_DIM), cos, sin).view(HEAD_DIM)
+        k = apply_gptj_rope(k.view(1, 1, HEAD_DIM), cos, sin).view(HEAD_DIM)
+    k_cache[slot] = k
+    v_cache[slot] = v
+    attn_partial = ergo_gqa_decode_torch_ref(
+        q.unsqueeze(0), k_cache[:kv_len].unsqueeze(0), v_cache[:kv_len].unsqueeze(0),
+        torch.tensor([kv_len]), attn_shard["wo"], is_local=is_local, window=cfg.local_attention_window,
+    )[0]
+    attn_full = reduce(attn_partial)
+    h = _residual_gate(attn_full, x_last, norms["post_attention_norm"], norms["post_attention_residual"], cfg)
+    ffn_in = _rms(h, norms["ffn_norm"], cfg.rms_norm_eps).to(torch.bfloat16)
+    if moe_shard is not None:
+        routed, shared, w, idx = rank_decode_moe(moe_shard, ffn_in, cfg)
+        routed_full = reduce(routed)
+        shared_full = reduce(shared)
+        routed_normed = F.rms_norm(routed_full.float(), (cfg.hidden_size,), None, cfg.rms_norm_eps)
+        exp_scales = moe_shard["expert_output_norm_scale"][idx[0]].float()
+        routed_out = torch.sum(w[0].unsqueeze(-1) * routed_normed * exp_scales, dim=0)
+        shared_out = _rms(shared_full, moe_shard["shared_norm"], cfg.rms_norm_eps)
+        ffn_out = (routed_out + shared_out).to(torch.bfloat16)
+    else:
+        u = F.relu(F.linear(ffn_in, dense_shard["up"]).float()).square().to(torch.bfloat16)
+        ffn_partial = F.linear(u, dense_shard["down"]).float()
+        ffn_out = reduce(ffn_partial).to(torch.bfloat16)
+    out = _residual_gate(ffn_out, h, norms["post_ffn_norm"], norms["post_ffn_residual"], cfg)
+    return out, k, v
+
+
 def decode_step(attn_shard: dict, moe_shard: dict | None, dense_shard: dict | None, norms: dict,
                 x_last: torch.Tensor, position: int, k_cache: torch.Tensor, v_cache: torch.Tensor,
                 kv_len: int, layer_idx: int, cfg: ErgoConfig, reduce=lambda t: t) -> torch.Tensor:
