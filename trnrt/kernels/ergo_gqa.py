@@ -456,7 +456,6 @@ if nki is not None:
         inv_l = nl.ndarray((KV_BLOCK, 1), dtype=nl.float32, buffer=nl.sbuf)
         out_bf = nl.ndarray((KV_BLOCK, HEAD_DIM), dtype=nl.bfloat16, buffer=nl.sbuf)
         diag_sb = nl.ndarray((KV_BLOCK, KV_BLOCK), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=diag_sb, src=diag_mask_f32)
 
         for qb in range(n_blk):
             nisa.dma_copy(dst=q_sb, src=q_in[:, qb * KV_BLOCK : (qb + 1) * KV_BLOCK])
@@ -471,6 +470,7 @@ if nki is not None:
                 nisa.nc_matmul(dst=sc_p, stationary=q_sb, moving=k_sb, accumulate=False)
                 nisa.tensor_scalar(dst=sc_sb, data=sc_p, op0=nl.multiply, operand0=float(scale_f32))
                 if kb == qb:
+                    nisa.dma_copy(dst=diag_sb, src=diag_mask_f32)
                     nisa.tensor_tensor(dst=sc_sb, data1=sc_sb, data2=diag_sb, op=nl.add)
 
                 nisa.tensor_reduce(dst=blk_max, op=nl.max, data=sc_sb, axis=1)
