@@ -189,14 +189,17 @@ Verified directly on published weights (`model-00001`, `model-00002`, and `model
 | `moe_decode_local` | `d1855687` | 247,315 | 4.38 | 342 | 0 / 0 / 0 |
 | `moe_decode_global` | `084610fc` | 260,296 | 4.21 | 310 | 0 / 0 / 0 |
 
-- **Next stage (`trn2.48xlarge`):** The full 65-shard checkpoint mirror is verified complete and ready for the first 64-rank Trainium2 `T=2048` prefill + 16-greedy-token parity run (`tools/run_ergo_trn2.py --mode generate`).
-
 ### 4. Step 3 Real-Weight 64-Rank Bring-Up (`trn2.48xlarge`, **Parity-Failing / Unverified**)
 
 > [!WARNING]
-> **Parity status: FAILED / UNVERIFIED.** Both prompts emitted high-frequency punctuation tokens (`[251336, 549, 251336, ...]`, `", and,  (  \n, ;, ,  "`) instead of the Bedrock `us.amazon.ergo-1.0` reference (`"The capital of France is Paris."`). Latency and memory numbers below are recorded strictly for bring-up tracking and **must not** be cited as validated inference performance until token parity is fixed.
+> **Parity status: FAILED / UNVERIFIED.** Both prompts emitted high-frequency punctuation tokens (`[251336, 549, 251336, ...]`, `", and,  (  \n, ;, ,  "`) instead of the Bedrock `us.amazon.ergo-1.0` reference (`"The capital of France is Paris."`, [`ergo_bedrock_ref.json`](ergo_bedrock_ref.json)). Latency and memory numbers below are recorded strictly for bring-up tracking and **must not** be cited as validated inference performance until token parity is fixed.
 
 - **Artifact:** [`docs/ergo_trn2_step3_unverified.json`](ergo_trn2_step3_unverified.json)
 - **Peak HBM & Load:** `18.575 GiB / 24.0 GiB` per logical core (`19,945,185,280` bytes, `5.425 GiB` free headroom); `10/10` NEFF cache hits (`22.042 s` warm compile, `94 s` S3 download, `2,661.953 s` parallel 64-rank v2 pack + HBM load).
 - **Warm B=1 decode speed (unverified tokens):** `49.835 ms/tok` (`20.066 tok/s`) on 62-token prompt; `48.654 ms/tok` (`20.553 tok/s`) on 2,048-token prompt (`15` decode steps after first token).
-- **Warm `T=2048` prefill breakdown (unverified tokens):** `53,002.176 ms` (`38.64 tok/s`) total = `6,810.227 ms` compute + `55.932 ms` KV repack + `46,136.017 ms` temporary `.cpu()` MoE-FFN chunk staging.
+- **Warm `T=2048` prefill wall time (unverified tokens):** `53,002.176 ms` (`38.64 tok/s`) measured wall time across `63` MoE layers × `128` host-synced `.cpu()` `B=16` chunk calls (`46,136.017 ms` `.cpu()` staging + `55.932 ms` KV repack + `6,810.227 ms` residual host-timer subtraction; pure on-device prefill is not yet measured).
+
+### 5. Early Checkpoint Parity & Live Roadmap
+
+- **Early CPU + `nki.simulate` parity (`PASS` on embed + Layers 0–1):** [`docs/ergo_ref_early_l0_1.json`](ergo_ref_early_l0_1.json) verified unmodified NVIDIA `nemo_automodel` against TrnRT `TP=64` on the 62-token chat prompt (`rel_l2 = 0.0` embed, `0.002111` Layer 0 dense, `0.005509` Layer 1 `v2` FP8-rebased MoE) and `nki.simulate` (`rel_l2 = 0.000559` GQA prefill, `0.0` `v2` MoE for `gather_hw=0/1`).
+- **Live gate checklist & guardrails:** See [`docs/ERGO_STATUS.md`](ERGO_STATUS.md) for the current 4-layer `trn2.48xlarge` bisect, 64-layer CPU greedy reference, on-device multi-chunk `1M` prefill, and `ErgoEngine` (`trnrt serve`) integration gates.

@@ -1,0 +1,96 @@
+{
+  "identity": {
+    "model_id": "Amazon-FMR/Ergo",
+    "prompt_ids_sha256": "08aa4293e04cc78196a69f50aa492e7c116559d6f4597384858197081ae90463",
+    "index_sha256": "0765a4df079ca7441a5663f8a9e3949aa51041e1d5f063ae6da95a5d73a500ba",
+    "seq": 62
+  },
+  "nemo_upstream_status": {
+    "automodel_dir_exists": true,
+    "import_ok": true,
+    "embed_ok": true,
+    "layer0_ok": true,
+    "layer1_moe_ok": true,
+    "error": null,
+    "layer1_error": null,
+    "layer1_up_transposed": true,
+    "layer1_down_transposed": true
+  },
+  "nemo_upstream_cmp": {
+    "ref_vs_nemo_embed": {
+      "rel_l2": 0.0,
+      "max_abs": 0.0,
+      "cos": 1.000009
+    },
+    "ref_vs_nemo_layer_0": {
+      "rel_l2": 0.0,
+      "max_abs": 0.0,
+      "cos": 1.000023
+    },
+    "ref_vs_nemo_layer_1": {
+      "rel_l2": 0.002372,
+      "max_abs": 2.42041,
+      "cos": 1.000043
+    },
+    "trnrt_vs_nemo_embed": {
+      "rel_l2": 0.0,
+      "max_abs": 0.0,
+      "cos": 1.000009
+    },
+    "trnrt_vs_nemo_layer_0": {
+      "rel_l2": 0.002111,
+      "max_abs": 0.319668,
+      "cos": 1.000021
+    },
+    "trnrt_vs_nemo_layer_1": {
+      "rel_l2": 0.005509,
+      "max_abs": 2.635712,
+      "cos": 1.00003
+    }
+  },
+  "trnrt_embed_cmp": {
+    "rel_l2": 0.0,
+    "max_abs": 0.0,
+    "cos": 1.000009
+  },
+  "layer_cmp": {
+    "layer_0_all62": {
+      "rel_l2": 0.002111,
+      "max_abs": 0.319668,
+      "cos": 1.000021
+    },
+    "layer_0_last": {
+      "rel_l2": 0.002244,
+      "max_abs": 0.095894,
+      "cos": 0.999998
+    },
+    "layer_1_all62": {
+      "rel_l2": 0.005135,
+      "max_abs": 2.368103,
+      "cos": 1.000032
+    },
+    "layer_1_last": {
+      "rel_l2": 0.005147,
+      "max_abs": 0.143993,
+      "cos": 0.999987
+    }
+  },
+  "nki_simulate": {
+    "gqa_prefill_l0_768": {
+      "rel_l2": 0.000559,
+      "max_abs": 0.0625,
+      "cos": 1.0
+    },
+    "moe_v2_l1_ghw0": {
+      "rel_l2": 0.0,
+      "max_abs": 0.0,
+      "cos": 1.000116
+    },
+    "moe_v2_l1_ghw1": {
+      "rel_l2": 0.0,
+      "max_abs": 0.0,
+      "cos": 1.000116
+    }
+  },
+  "elapsed_s": 1001.76
+}

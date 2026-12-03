@@ -1,0 +1,6 @@
+{
+  "modelId": "us.amazon.ergo-1.0",
+  "prompt": "What is the capital of France? Answer in one short sentence.",
+  "rendered_chat_prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>What is the capital of France? Answer in one short sentence.<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>",
+  "text": "The capital of France is Paris."
+}
