@@ -6,6 +6,7 @@
 | [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) | `Qwen3_5ForConditionalGeneration`, `Qwen3_5ForCausalLM` | 🧪 Experimental: CPU-verified, not yet run on Trainium2 |
 | [GLM-5.3](https://huggingface.co/zai-org/GLM-5.3) | `GlmMoeDsaForCausalLM` | 🧪 Experimental: CPU-verified, not yet run on Trainium2 |
 | [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) | `DeepseekV41ForCausalLM` | 🧪 Experimental: CPU-verified, not yet run on Trainium2 |
+| [Amazon Ergo](https://huggingface.co/Amazon-FMR/Ergo) | `ErgoForCausalLM` | 🧪 Experimental: CPU-verified, not yet run on Trainium2 |
 
 ## What the levels mean
 
@@ -83,6 +84,23 @@ weights with 32 x 32 block scales, routed experts in MXFP4.
 | Not yet | the DSpark draft head, MXFP4 experts kept packed on the device, FP8 KV caches, speculative decoding |
 | Found on the way | DeepSeek's released reference reads a stale index key in a decode step that leaves a compression group open; the test harness corrects it at run time and a test pins both behaviours |
 
+## Amazon Ergo (`ergo`)
+
+64 layers over one fp32 residual stream: 48 attend to a 512-key sliding window with rotary embeddings, 16 (every 4th)
+to the whole context without position embeddings; GQA with 64 query and 8 KV heads of 128 and per-head QK norms. Layer
+0 has a dense relu² MLP; layers 1 to 63 a MoE of 256 relu² experts (top 8, sigmoid routing with a selection bias) plus a
+shared expert, each expert's output RMS-normalised by its own scale before its routing weight. Sandwich norms and a
+learned residual gate around every block. 1.1T parameters, 55B active; MXFP4 experts (626 GB).
+
+| | |
+|---|---|
+| Code | `trnrt/models/ergo.py` (config, decoder, loader) |
+| Reference | transformers 5.25.1 `ergo` (`modeling_ergo.py`, the "ergo" checkpoint mapping), transcribed to plain torch in `tests/reference/ergo_hf.py` because the test environment pins transformers 5.17.0; the transcription equals transformers' own model (0.0 in fp32 and bf16) wherever 5.25.1 is installed |
+| Checked on CPU | reduced configuration (hidden 64, 6 layers of which 2 global, a 6-key window, 8 experts top 3, fp32): every position's logits through chunked prefill and decode across the window boundary at 1e-4 (measured ~4e-6) of the reference, at tp 1, 2 and 4 and with a vocab-parallel head; the MXFP4 layout, decoded and refit to per-row FP8, bit-identical to the unquantized one; bf16 within 0.05 of the bf16 reference; greedy through the engine equal to the reference's, a prefix hit equal to cold |
+| Parallelism | query heads split over tp (KV heads split up to tp 8, then replicated); the routed experts expert-parallel (E / tp whole experts a rank: each expert's output norm needs its full output row); the dense MLP and shared expert split; one engine of 64 ranks on a `trn2.48xlarge` (~17 GiB of weights a rank) |
+| Checkpoint | the released names (`layers.{i}.attention.wqkv`, `feed_forward.up_proj` ...) and layouts, as transformers' conversion mapping reads them; MXFP4 experts are decoded exactly and, on a device, refit to FP8 with one power-of-two scale per row (exact, refused otherwise; the released rows span 3 to 9 binades, the refit holds 13) |
+| Not yet | the chat parsers and the tokenizer without transformers 5.25; the DSpark draft model; `global_attention_scale`; MXFP8 checkpoints; a window-sized KV cache for the sliding layers (they keep every position, masked); expert kernels (the experts are dense XLA einsums) |
+
 ## Device paths not yet run
 
 Nothing below has run on Trainium2. Each is what a device bring-up of these models starts from.
@@ -91,4 +109,5 @@ Nothing below has run on Trainium2. Each is what a device bring-up of these mode
 |---|---|
 | Qwen3.8-27B | capture and compile its graphs on a CPU host; one engine of 8 ranks (`--tp 8`): the 24 query heads do not split over 16. The Gated DeltaNet prefill kernel route is opt-in (`TRNRT_QWEN_GDN_KERNEL=1`) |
 | GLM-5.3 | a MoE route at tp 64: the expert-parallel layout (`TRNRT_GLM_MOE_EP=1`, `tools/check_moe_ep.py` first); per-graph compiler arguments for its decode pieces |
+| Amazon Ergo | one engine of 64 ranks (`--tp 64 --engines 1`); capture and compile its graphs on a CPU host; the 626 GB checkpoint staged on the host; the experts' dense XLA einsums read every local expert each step, the first thing to replace with a kernel that skips experts no row is routed to |
 | DeepSeek-V4.1-Flash | prefill runs as one graph over all layers (the indexer's selection must not cross a cut between layers); Engram's in-graph hash uses int64 arithmetic; the experts are dequantized from their FP8 refit; with the released roundings on, tensor parallelism needs expert and output-projection slices of whole 32-blocks, which the released expert width is not at 64 ranks (an expert-parallel layout, or the roundings off); the roundings put FP8 casts in the graphs, which neuronx-cc may accept only with its FP8 option, and the runner adds that option only for FP8 weights or an FP8 KV cache (a first device run can set `TRNRT_DSV41_QUANTIZE=0`); where ranks share an output group, the released-rounding path still builds a slightly different graph on each rank, where a device needs one graph for all; the deferred cache writes resolve repeated destinations with an amax scatter, whose lowering on the device is not known; the exact MXFP4-to-FP8 refit is checked row by row at load and refuses a row it cannot hold exactly, so whether every released expert row fits shows only on the real checkpoint |

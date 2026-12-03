@@ -39,6 +39,7 @@ class Family:
 QWEN3_5 = Family("qwen3_5", "qwen3", "qwen3_coder", "qwen")
 GLM_MOE_DSA = Family("glm_moe_dsa", "glm45", "glm47", "glm")
 DEEPSEEK_V41 = Family("deepseek_v41", "deepseek_v41", "deepseek_v41", "deepseek")
+ERGO = Family("ergo", "ergo", "ergo", "ergo")
 
 # architectures[0] of a config.json -> its family. Qwen3.8-27B's released checkpoint declares the composite
 # Qwen3_5ForConditionalGeneration (its text model under text_config, its weights under model.language_model.); a
@@ -48,6 +49,7 @@ FAMILIES: dict[str, Family] = {
     "Qwen3_5ForCausalLM": QWEN3_5,
     "GlmMoeDsaForCausalLM": GLM_MOE_DSA,
     "DeepseekV41ForCausalLM": DEEPSEEK_V41,
+    "ErgoForCausalLM": ERGO,
 }
 
 

@@ -24,6 +24,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
   inference code run in fp32 with its stale index-key read corrected, the decoder following its activation roundings by
   default, `TRNRT_DSV41_QUANTIZE=0` turning them off) and none
   has run on Trainium2 yet ([docs/MODELS.md](docs/MODELS.md)). GLM-5.3-Flash's code paths are unchanged.
+- Amazon Ergo (`ErgoForCausalLM`), experimental: the decoder, its released checkpoint layout with MXFP4 experts (decoded
+  exactly, refit to per-row FP8 on a device) and expert-parallel routed experts. It matches transformers 5.25.1's Ergo on
+  CPU on a reduced random configuration and has not run on Trainium2 yet ([docs/MODELS.md](docs/MODELS.md)).
 - The model family is chosen from `config.json`'s architecture (`trnrt/models/families.py`); a family's module is
   imported only when its architecture is named. The families share a single-stream decoder base
   (`trnrt/models/plain.py`).
