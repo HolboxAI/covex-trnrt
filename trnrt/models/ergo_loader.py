@@ -27,9 +27,13 @@ def _get(wm: dict, path: str, name: str) -> torch.Tensor:
 
 
 def _slice(wm: dict, path: str, name: str, idx) -> torch.Tensor:
-    """Read a shard via get_slice (mmap) and return it contiguous."""
+    """Read a tensor whole (get_tensor, sequential/page-cached) and cut the shard in torch.
+
+    The dim-1/dim-2 shards are strided in the checkpoint, and get_slice over a middle dimension is
+    an I/O-bound seek-heavy read; a whole-tensor read is sequential and the OS page cache serves the
+    other 63 ranks. Correctness-first; revisit with a shared mmap cache if load time ever matters."""
     with safetensors.safe_open(os.path.join(path, wm[name]), framework="pt", device="cpu") as f:
-        return f.get_slice(name)[idx].contiguous()
+        return f.get_tensor(name)[idx].contiguous()
 
 
 def load_attention_rank(wm: dict, path: str, cfg: ErgoConfig, layer: int, rank: int) -> dict:
