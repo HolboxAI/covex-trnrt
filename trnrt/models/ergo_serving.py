@@ -124,6 +124,34 @@ class ErgoServingDecoder(nn.Module):
     def layer_tensors(self, i):
         return ()  # weights live on the layer; nothing extra passed to the group graph
 
+    def prep_prefill(self, input_ids, positions, block_table, swa_table=None, swa_first=None, ngram_ids=None):
+        """Embed the chunk; the torch-native prefill_step computes its own masks, so no bias tensors."""
+        h = F.embedding(input_ids, self.embed.weight)                       # [S, H] F32
+        attn = {None: (None,), self.window: (None,)}                        # window -> bias (unused here)
+        return h, attn
+
+    def group_fn(self, idxs):
+        """A group of layers for the piecewise prefill: run prefill_step over the group."""
+        def run_group(h, positions, slot_mapping, block_table, biases, table_w, bias_w, **kw):
+            for i in idxs:
+                layer = self.layers[i]
+                h = prefill_step(layer.attn, layer.moe, layer.dense, layer.norms, h, positions,
+                                 layer.k_cache, layer.v_cache, 0, i, self.cfg)
+                h = h.to(self.dtype)
+            return h
+        return run_group
+
+    def post_prefill(self, h, last_index, temperature, top_p, top_k, min_p, noise, board, write_slot,
+                     bitmask=None, penalties=None, plp_targets=None):
+        """Final norm + head + sample the token at last_index."""
+        from ..engine.sampler import sample
+        h = F.rms_norm(h.float(), (self.cfg.hidden_size,), self.norm.float(), self.cfg.rms_norm_eps)
+        logits = F.linear(h.to(self.dtype), self.head)                      # [S, V]
+        out = sample(logits[last_index].reshape(1, -1).float(), temperature, top_p, top_k, min_p, noise,
+                     bitmask, penalties)
+        board.index_put_((write_slot,), out[:, 0])
+        return out
+
     # ---- forward (torch-native reference loops) ----
     def forward_decode_contig(self, input_ids, positions, k_caches, v_caches, slots, kv_lens, reduce=lambda t: t):
         """Decode one token per sequence (B=1 reference, contiguous caches). Returns logits [V]."""
