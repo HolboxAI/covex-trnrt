@@ -66,6 +66,25 @@ def rank_decode_moe(moe_shard: dict, ffn_in: torch.Tensor, cfg: ErgoConfig):
     return routed, shared, w, idx
 
 
+def rank_decode_moe_batch(moe_shard: dict, ffn_in: torch.Tensor, cfg: ErgoConfig):
+    """Batched MoE: ffn_in [B, H] -> (routed [B, top_k, H] pre-norm, shared [B, H], w [B, top_k], idx [B, top_k])."""
+    w, idx = route_ergo_topk(ffn_in, moe_shard["gate_kernel"], moe_shard["router_bias"],
+                             cfg.num_experts_per_tok, cfg.moe_routed_scaling_factor)
+    B = ffn_in.shape[0]
+    routed = torch.zeros(B, cfg.num_experts_per_tok, cfg.hidden_size, dtype=torch.float32)
+    for b in range(B):
+        for slot in range(cfg.num_experts_per_tok):
+            e = int(idx[b, slot].item())
+            w_up = dequant_mxfp4(moe_shard["up_proj"][e], moe_shard["up_proj_scale"][e], dtype=torch.bfloat16)
+            w_dn = dequant_mxfp4(moe_shard["down_proj"][e], moe_shard["down_proj_scale"][e], dtype=torch.bfloat16)
+            act = F.relu(F.linear(ffn_in[b].to(torch.bfloat16), w_up).float()).square().to(torch.bfloat16)
+            routed[b, slot] = F.linear(act, w_dn).float()
+    su = ffn_in.to(torch.bfloat16) @ moe_shard["shared_up_proj"]          # [B, H] @ [H, Is] = [B, Is]
+    sa = F.relu(su.float()).square().to(torch.bfloat16)
+    shared = sa @ moe_shard["shared_down_proj"]                            # [B, Is] @ [Is, H] = [B, H]
+    return routed, shared, w, idx
+
+
 def _residual_gate(branch: torch.Tensor, residual: torch.Tensor, norm_w: torch.Tensor,
                    residual_scale: torch.Tensor, cfg: ErgoConfig) -> torch.Tensor:
     """post_*_norm -> ErgoResidual gate (variance-preserving), as in ErgoBlock.forward."""

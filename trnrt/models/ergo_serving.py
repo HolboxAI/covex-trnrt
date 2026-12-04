@@ -17,11 +17,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .ergo import ErgoConfig
+from .ergo import ErgoConfig, ErgoRotaryTable, apply_gptj_rope
 from .ergo_loader import load_rank
 from .ergo_rank_decode import (decode_forward, prefill_forward, serving_decode_step, prefill_step,
-                               gather_kv, rank_decode_attention, rank_decode_moe, _residual_gate,
-                               _rope_table, HEAD_DIM)
+                               gather_kv, rank_decode_attention, rank_decode_moe, rank_decode_moe_batch,
+                               _residual_gate, _rope_table, HEAD_DIM)
 
 
 class ErgoLayer:
@@ -113,8 +113,9 @@ class ErgoServingDecoder(nn.Module):
 
     def bind_kv_cache(self, k_caches, v_caches, page_size, fp8_max=None, max_rows=1, max_keys=None):
         for layer, k, v in zip(self.layers, k_caches, v_caches):
-            layer.k_cache = k
-            layer.v_cache = v
+            # the engine allocates [slots, nkv, d]; Ergo has 1 KV head per rank -> drop the nkv dim
+            layer.k_cache = k[:, 0] if k.dim() == 3 else k
+            layer.v_cache = v[:, 0] if v.dim() == 3 else v
         self.page_size = page_size
 
     # ---- engine interface (mirrors DecoderForCausalLM for model_runner._piecewise) ----
@@ -176,45 +177,45 @@ class ErgoServingDecoder(nn.Module):
 
     def forward_decode_paged(self, input_ids, positions, block_table, context_lens, slot_mapping,
                              k_caches, v_caches, reduce=lambda t: t):
-        """Decode one token per sequence (B=1 reference) from the engine's paged cache.
-        Returns logits [V]."""
-        x = F.embedding(input_ids, self.embed.weight)[0]                       # [H]
+        """Decode one token per sequence (B batched) from the engine's paged cache.
+        Returns logits [B, V]."""
+        B = input_ids.shape[0]
+        x = F.embedding(input_ids, self.embed.weight)                       # [B, H] F32
         prev_lens = (context_lens - 1).clamp(min=0)
+        rotary = ErgoRotaryTable(HEAD_DIM, self.cfg.max_position_embeddings, self.cfg.rope_theta)
         for i, layer in enumerate(self.layers):
             is_local = self.cfg.is_local_layer(i)
             attn_in = F.rms_norm(x.float(), (self.cfg.hidden_size,),
                                   layer.norms["attention_norm"].float(), self.cfg.rms_norm_eps).to(self.dtype)
-            k_prev = gather_kv(k_caches[i], block_table, prev_lens, self.page_size)[0]   # [S_prev, 128]
-            v_prev = gather_kv(v_caches[i], block_table, prev_lens, self.page_size)[0]
-            qkv = F.linear(attn_in, layer.attn["wqkv"])                     # [3*d]
-            q, k, v = qkv.split((HEAD_DIM, HEAD_DIM, HEAD_DIM))
+            k_prev = gather_kv(k_caches[i], block_table, prev_lens, self.page_size)   # [B, S_prev, 128]
+            v_prev = gather_kv(v_caches[i], block_table, prev_lens, self.page_size)
+            qkv = F.linear(attn_in, layer.attn["wqkv"])                     # [B, 3*d]
+            q, k, v = qkv.split((HEAD_DIM, HEAD_DIM, HEAD_DIM), dim=-1)
             q = F.rms_norm(q.float(), (HEAD_DIM,), layer.attn["q_norm"].float(), self.cfg.rms_norm_eps).to(self.dtype)
             k = F.rms_norm(k.float(), (HEAD_DIM,), layer.attn["k_norm"].float(), self.cfg.rms_norm_eps).to(self.dtype)
             if is_local:
-                from .ergo_rank_decode import _rope_table
-                cos, sin = _rope_table(int(positions.item()), self.cfg)
-                from .ergo import apply_gptj_rope
-                q = apply_gptj_rope(q.view(1, 1, HEAD_DIM), cos, sin).view(HEAD_DIM)
-                k = apply_gptj_rope(k.view(1, 1, HEAD_DIM), cos, sin).view(HEAD_DIM)
+                cos, sin = rotary.cos_sin(positions)
+                q = apply_gptj_rope(q.view(B, 1, HEAD_DIM), cos, sin).view(B, HEAD_DIM)
+                k = apply_gptj_rope(k.view(B, 1, HEAD_DIM), cos, sin).view(B, HEAD_DIM)
             k_caches[i][slot_mapping] = k
             v_caches[i][slot_mapping] = v
-            k_all = torch.cat([k_prev, k.unsqueeze(0)], dim=0).unsqueeze(0)    # [1, S, 128]
-            v_all = torch.cat([v_prev, v.unsqueeze(0)], dim=0).unsqueeze(0)
-            from .ergo_rank_decode import rank_decode_attention
-            attn_partial = rank_decode_attention(layer.attn, attn_in, int(positions.item()),
-                                                 k_all[0], v_all[0], int(context_lens.item()), self.cfg, is_local)
+            k_all = torch.cat([k_prev, k.unsqueeze(1)], dim=1)              # [B, S, 128]
+            v_all = torch.cat([v_prev, v.unsqueeze(1)], dim=1)
+            from ..kernels.ergo_gqa import ergo_gqa_decode_torch_ref
+            attn_partial = ergo_gqa_decode_torch_ref(q, k_all, v_all, context_lens, layer.attn["wo"],
+                                                     is_local=is_local, window=self.cfg.local_attention_window)
             attn_full = reduce(attn_partial)
             h = _residual_gate(attn_full, x, layer.norms["post_attention_norm"],
                                layer.norms["post_attention_residual"], self.cfg)
             ffn_in = F.rms_norm(h.float(), (self.cfg.hidden_size,), layer.norms["ffn_norm"].float(),
                                 self.cfg.rms_norm_eps).to(self.dtype)
             if layer.moe is not None:
-                routed, shared, w, idx = rank_decode_moe(layer.moe, ffn_in, self.cfg)
+                routed, shared, w, idx = rank_decode_moe_batch(layer.moe, ffn_in, self.cfg)
                 routed_full = reduce(routed)
                 shared_full = reduce(shared)
                 routed_normed = F.rms_norm(routed_full.float(), (self.cfg.hidden_size,), None, self.cfg.rms_norm_eps)
-                exp_scales = layer.moe["expert_output_norm_scale"][idx[0]].float()
-                routed_out = torch.sum(w[0].unsqueeze(-1) * routed_normed * exp_scales, dim=0)
+                exp_scales = layer.moe["expert_output_norm_scale"][idx].float()   # [B, top_k, H]
+                routed_out = torch.sum(w.unsqueeze(-1) * routed_normed * exp_scales, dim=1)   # [B, H]
                 shared_out = F.rms_norm(shared_full.float(), (self.cfg.hidden_size,),
                                         layer.moe["shared_norm"].float(), self.cfg.rms_norm_eps)
                 ffn_out = (routed_out + shared_out).to(self.dtype)
@@ -225,7 +226,7 @@ class ErgoServingDecoder(nn.Module):
             x = _residual_gate(ffn_out, h, layer.norms["post_ffn_norm"],
                                layer.norms["post_ffn_residual"], self.cfg)
         h = F.rms_norm(x.float(), (self.cfg.hidden_size,), self.norm.float(), self.cfg.rms_norm_eps)
-        return F.linear(h.to(self.dtype), self.head)
+        return F.linear(h.to(self.dtype), self.head)                          # [B, V]
 
     def forward_decode(self, input_ids, positions, block_table, context_lens, slot_mapping,
                        temperature, top_p, top_k, min_p, noise, board, read_slot, write_slot,
@@ -240,8 +241,8 @@ class ErgoServingDecoder(nn.Module):
         k_caches = [layer.k_cache for layer in self.layers]
         v_caches = [layer.v_cache for layer in self.layers]
         logits = self.forward_decode_paged(input_ids, positions, block_table, context_lens, slot_mapping,
-                                           k_caches, v_caches, reduce)          # [V]
-        out = sample(logits.unsqueeze(0).float(), temperature, top_p, top_k, min_p, noise, bitmask, penalties)
+                                           k_caches, v_caches, reduce)          # [B, V]
+        out = sample(logits.float(), temperature, top_p, top_k, min_p, noise, bitmask, penalties)
         board.index_put_((write_slot,), out[:, 0])
         return out
 
