@@ -99,8 +99,8 @@ class ErgoServingDecoder(nn.Module):
         self.page_size = page_size
 
     # ---- forward (torch-native reference loops) ----
-    def forward_decode(self, input_ids, positions, k_caches, v_caches, slots, kv_lens, reduce=lambda t: t):
-        """Decode one token per sequence (B=1 reference). Returns logits [V]."""
+    def forward_decode_contig(self, input_ids, positions, k_caches, v_caches, slots, kv_lens, reduce=lambda t: t):
+        """Decode one token per sequence (B=1 reference, contiguous caches). Returns logits [V]."""
         x = F.embedding(input_ids, self.embed.weight)[0]                       # [H] F32
         for i, layer in enumerate(self.layers):
             out, k, v = serving_decode_step(
@@ -123,8 +123,7 @@ class ErgoServingDecoder(nn.Module):
     def forward_decode_paged(self, input_ids, positions, block_table, context_lens, slot_mapping,
                              k_caches, v_caches, reduce=lambda t: t):
         """Decode one token per sequence (B=1 reference) from the engine's paged cache.
-        Returns logits [V]. Gathers the previous tokens' K/V (gather_kv), stores the new K/V at
-        slot_mapping, then attends over the full context."""
+        Returns logits [V]."""
         x = F.embedding(input_ids, self.embed.weight)[0]                       # [H]
         prev_lens = (context_lens - 1).clamp(min=0)
         for i, layer in enumerate(self.layers):
@@ -173,3 +172,21 @@ class ErgoServingDecoder(nn.Module):
                                layer["norms"]["post_ffn_residual"], self.cfg)
         h = F.rms_norm(x.float(), (self.cfg.hidden_size,), self.norm.float(), self.cfg.rms_norm_eps)
         return F.linear(h.to(self.dtype), self.head)
+
+    def forward_decode(self, input_ids, positions, block_table, context_lens, slot_mapping,
+                       temperature, top_p, top_k, min_p, noise, board, read_slot, write_slot,
+                       bitmask=None, penalties=None, swa_table=None, swa_first=None,
+                       state_slot=None, ngram_ids=None, reduce=None):
+        """The engine's full decode signature (B=1 reference). Runs the paged decode loop, samples,
+        and stores the sampled token id into board[write_slot]. `reduce` is the TP AllReduce
+        (identity for the single-rank reference)."""
+        if reduce is None:
+            reduce = lambda t: t  # noqa: E731
+        from ..engine.sampler import sample
+        k_caches = [layer["k_cache"] for layer in self.layers]
+        v_caches = [layer["v_cache"] for layer in self.layers]
+        logits = self.forward_decode_paged(input_ids, positions, block_table, context_lens, slot_mapping,
+                                           k_caches, v_caches, reduce)          # [V]
+        out = sample(logits.unsqueeze(0).float(), temperature, top_p, top_k, min_p, noise, bitmask, penalties)
+        board.index_put_((write_slot,), out[:, 0])
+        return out
