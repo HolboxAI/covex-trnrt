@@ -192,6 +192,11 @@ class ErgoServingDecoder(nn.Module):
         prev_lens = (context_lens - 1).clamp(min=0)
         rotary = ErgoRotaryTable(HEAD_DIM, self.cfg.max_position_embeddings, self.cfg.rope_theta)
         for i, layer in enumerate(self.layers):
+            if self.use_nki:
+                import torch.distributed as dist
+                x = self._nki_decode_layer(layer, x, positions, block_table, context_lens, slot_mapping,
+                                           i, dist.group.WORLD)
+                continue
             is_local = self.cfg.is_local_layer(i)
             attn_in = F.rms_norm(x.float(), (self.cfg.hidden_size,),
                                   layer.norms["attention_norm"].float(), self.cfg.rms_norm_eps).to(self.dtype)

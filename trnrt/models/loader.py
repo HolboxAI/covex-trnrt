@@ -136,8 +136,10 @@ def load_model(path: str, cfg: ModelConfig, dtype: torch.dtype, device: torch.de
         from .ergo import ErgoConfig
         from .ergo_serving import ErgoServingDecoder
 
-        return ErgoServingDecoder(path, ErgoConfig.from_json(os.path.join(path, "config.json")),
-                                  rank=tp_rank, tp_size=tp_size)
+        dec = ErgoServingDecoder(path, ErgoConfig.from_json(os.path.join(path, "config.json")),
+                                 rank=tp_rank, tp_size=tp_size)
+        dec.use_nki = (device.type == "neuron")  # NKI kernels + all_reduce only on the device
+        return dec
     cls = ARCHITECTURES.get(cfg.architecture)
     if cls is None:
         raise NotImplementedError(f"architecture {cfg.architecture} is not supported (have: {sorted(ARCHITECTURES)})")
