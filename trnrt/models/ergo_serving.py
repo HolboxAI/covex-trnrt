@@ -17,7 +17,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .ergo import ErgoConfig, ErgoRotaryTable, apply_gptj_rope
+from .ergo import ErgoConfig, ErgoRotaryTable, apply_gptj_rope, route_ergo_topk
 from .ergo_loader import load_rank
 from .ergo_rank_decode import (decode_forward, prefill_forward, serving_decode_step, prefill_step,
                                gather_kv, rank_decode_attention, rank_decode_moe, rank_decode_moe_batch,
@@ -81,6 +81,7 @@ class ErgoServingDecoder(nn.Module):
             ))
         self.nkv = 1                       # 1 KV head per rank at TP=64
         self.window = cfg.local_attention_window   # sliding window for local layers
+        self.use_nki = False               # device path: swap torch refs for the NKI kernels + all_reduce
         # Pack the MoE shards into the NKI kernel's tile format, once (shared across layers).
         from ..kernels.ergo_moe_mxfp4 import pack_rank_mxfp4_weights, prepare_nki_tables
         self.moe_tables = prepare_nki_tables()
@@ -274,3 +275,75 @@ class ErgoServingDecoder(nn.Module):
                      bitmask, penalties)
         board.index_put_((write_slot,), out[:, 0])
         return out
+
+    # ---- device path: NKI kernels + all_reduce (unvalidated; needs a Neuron run) ----
+    def _nki_decode_layer(self, layer, x, positions, block_table, context_lens, slot_mapping, i, group):
+        """One batched decode layer on device: NKI GQA decode + NKI MXFP4 MoE + funcol.all_reduce.
+        Mirrors tools/bench_ergo_gate1_trn2.py ErgoGate1DecodeLayer.forward, with the full norms and
+        variance-preserving residual gates. group = the 64-rank TP group (dist.group.WORLD)."""
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+        from trnrt import platform
+        import torch.distributed._functional_collectives as funcol
+        from ..kernels.ergo_gqa import ergo_gqa_decode_kernel, pack_kv_cache_blocks, build_decode_kv_mask
+        from ..kernels.ergo_moe_mxfp4 import ergo_moe_mxfp4_kernel
+
+        B = x.shape[0]
+        is_local = self.cfg.is_local_layer(i)
+        attn_in = F.rms_norm(x.float(), (self.cfg.hidden_size,), layer.norms["attention_norm"].float(),
+                             self.cfg.rms_norm_eps).to(self.dtype)
+        qkv = F.linear(attn_in, layer.attn["wqkv"])                         # [B, 3*d]
+        q, k, v = qkv.split((HEAD_DIM, HEAD_DIM, HEAD_DIM), dim=-1)
+        q = F.rms_norm(q.float(), (HEAD_DIM,), layer.attn["q_norm"].float(), self.cfg.rms_norm_eps).to(self.dtype)
+        k = F.rms_norm(k.float(), (HEAD_DIM,), layer.attn["k_norm"].float(), self.cfg.rms_norm_eps).to(self.dtype)
+        if is_local:
+            rotary = ErgoRotaryTable(HEAD_DIM, self.cfg.max_position_embeddings, self.cfg.rope_theta)
+            cos, sin = rotary.cos_sin(positions)
+            q = apply_gptj_rope(q.view(B, 1, HEAD_DIM), cos, sin).view(B, HEAD_DIM)
+            k = apply_gptj_rope(k.view(B, 1, HEAD_DIM), cos, sin).view(B, HEAD_DIM)
+        prev_lens = (context_lens - 1).clamp(min=0)
+        k_prev = gather_kv(layer.k_cache, block_table, prev_lens, self.page_size)
+        v_prev = gather_kv(layer.v_cache, block_table, prev_lens, self.page_size)
+        layer.k_cache[slot_mapping] = k
+        layer.v_cache[slot_mapping] = v
+        k_all = torch.cat([k_prev, k.unsqueeze(1)], dim=1)                  # [B, S, 128]
+        v_all = torch.cat([v_prev, v.unsqueeze(1)], dim=1)
+        k_blocks, v_blocks = pack_kv_cache_blocks(k_all, v_all)
+        mask_blocks = build_decode_kv_mask(B, k_all.shape[1], context_lens, is_local=is_local,
+                                           window=self.cfg.local_attention_window, device=q.device)
+        ctx = wrap_nki(ergo_gqa_decode_kernel)[platform.nki_grid()](
+            q_in=q.t().contiguous(), k_blocks=k_blocks, v_blocks=v_blocks, mask_blocks=mask_blocks,
+            scale_f32=float(HEAD_DIM) ** -0.5,
+        )
+        attn_partial = funcol.all_reduce(F.linear(ctx, layer.attn["wo"]), "sum", group)
+        h = _residual_gate(attn_partial, x, layer.norms["post_attention_norm"],
+                           layer.norms["post_attention_residual"], self.cfg)
+        ffn_in = F.rms_norm(h.float(), (self.cfg.hidden_size,), layer.norms["ffn_norm"].float(),
+                            self.cfg.rms_norm_eps).to(self.dtype)
+        if layer.moe is not None:
+            w, idx = route_ergo_topk(ffn_in, layer.moe["gate_kernel"], layer.moe["router_bias"],
+                                     self.cfg.num_experts_per_tok, self.cfg.moe_routed_scaling_factor)
+            c_tiles = self.cfg.hidden_size // 128
+            x_ct = ffn_in.view(B, c_tiles, 128).permute(2, 1, 0).reshape(128, c_tiles * B).contiguous()
+            routed = wrap_nki(ergo_moe_mxfp4_kernel)[platform.nki_grid()](
+                x_ct=x_ct, idx_i32=idx.to(torch.int32),
+                up_u8=layer.moe_packed["up_u8"], up_sc=layer.moe_packed["up_sc"],
+                dn_u8=layer.moe_packed["dn_u8"], dn_sc=layer.moe_packed["dn_sc"],
+                lut_e2m1=self.moe_tables["lut_e2m1"], lut_e8m0=self.moe_tables["lut_e8m0"],
+                oh4_bf16=self.moe_tables["oh4_bf16"], sh32_bf16=self.moe_tables["sh32_bf16"],
+            )
+            expert_partial = funcol.all_reduce(routed, "sum", group)        # [B, top_k, H]
+            su = ffn_in @ layer.moe["shared_up_proj"]
+            sa = F.relu(su.float()).square().to(self.dtype)
+            shared_partial = funcol.all_reduce(sa @ layer.moe["shared_down_proj"], "sum", group)
+            routed_normed = F.rms_norm(expert_partial.float(), (self.cfg.hidden_size,), None, self.cfg.rms_norm_eps)
+            exp_scales = layer.moe["expert_output_norm_scale"][idx].float()
+            routed_out = torch.sum(w.unsqueeze(-1) * routed_normed * exp_scales, dim=1)
+            shared_out = F.rms_norm(shared_partial.float(), (self.cfg.hidden_size,),
+                                    layer.moe["shared_norm"].float(), self.cfg.rms_norm_eps)
+            ffn_out = (routed_out + shared_out).to(self.dtype)
+        else:
+            u = F.relu(F.linear(ffn_in, layer.dense["up"]).float()).square().to(self.dtype)
+            ffn_partial = funcol.all_reduce(F.linear(u, layer.dense["down"]).float(), "sum", group)
+            ffn_out = ffn_partial.to(self.dtype)
+        return _residual_gate(ffn_out, h, layer.norms["post_ffn_norm"],
+                              layer.norms["post_ffn_residual"], self.cfg)
