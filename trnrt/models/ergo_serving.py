@@ -24,6 +24,22 @@ from .ergo_rank_decode import (decode_forward, prefill_forward, serving_decode_s
                                _rope_table, HEAD_DIM)
 
 
+class ErgoLayer:
+    """One rank's per-layer shard + replicated norms, with the attributes the engine inspects
+    (model_runner._piecewise reads `.moe_blob` and `.moe`)."""
+
+    __slots__ = ("attn", "moe", "dense", "norms", "moe_blob", "k_cache", "v_cache")
+
+    def __init__(self, attn, moe, dense, norms):
+        self.attn = attn
+        self.moe = moe            # MoE shard dict (truthy) or None (dense layer)
+        self.dense = dense        # dense shard dict (truthy) or None (MoE layer)
+        self.norms = norms
+        self.moe_blob = False     # no packed expert blob; MXFP4 dequants in-graph
+        self.k_cache = None
+        self.v_cache = None
+
+
 class ErgoServingDecoder(nn.Module):
     def __init__(self, path: str, cfg: ErgoConfig, rank: int = 0, tp_size: int = 64, dtype: torch.dtype = torch.bfloat16):
         super().__init__()
@@ -48,11 +64,12 @@ class ErgoServingDecoder(nn.Module):
         self.layers = []
         for i in range(cfg.num_hidden_layers):
             p = f"layers.{i}"
-            self.layers.append({
-                "attn": shards[f"{p}.attention"],
-                "moe": shards[f"{p}.ffn"] if cfg.is_moe_layer(i) else None,
-                "dense": None if cfg.is_moe_layer(i) else shards[f"{p}.ffn"],
-                "norms": {
+            ffn = shards[f"{p}.ffn"]
+            self.layers.append(ErgoLayer(
+                attn=shards[f"{p}.attention"],
+                moe=ffn if cfg.is_moe_layer(i) else None,
+                dense=None if cfg.is_moe_layer(i) else ffn,
+                norms={
                     "attention_norm": get(f"{p}.attention_norm.weight"),
                     "post_attention_norm": get(f"{p}.post_attention_norm.weight"),
                     "post_attention_residual": get(f"{p}.post_attention_residual.scale"),
@@ -60,7 +77,9 @@ class ErgoServingDecoder(nn.Module):
                     "post_ffn_norm": get(f"{p}.post_ffn_norm.weight"),
                     "post_ffn_residual": get(f"{p}.post_ffn_residual.scale"),
                 },
-            })
+            ))
+        self.nkv = 1                       # 1 KV head per rank at TP=64
+        self.window = cfg.local_attention_window   # sliding window for local layers
 
     # ---- cache contract (mirrors DecoderForCausalLM) ----
     def kv_layers(self):
@@ -94,9 +113,16 @@ class ErgoServingDecoder(nn.Module):
 
     def bind_kv_cache(self, k_caches, v_caches, page_size, fp8_max=None, max_rows=1, max_keys=None):
         for layer, k, v in zip(self.layers, k_caches, v_caches):
-            layer["k_cache"] = k
-            layer["v_cache"] = v
+            layer.k_cache = k
+            layer.v_cache = v
         self.page_size = page_size
+
+    # ---- engine interface (mirrors DecoderForCausalLM for model_runner._piecewise) ----
+    def layer_kind(self, i):
+        return ("moe",) if self.cfg.is_moe_layer(i) else ("dense",)
+
+    def layer_tensors(self, i):
+        return ()  # weights live on the layer; nothing extra passed to the group graph
 
     # ---- forward (torch-native reference loops) ----
     def forward_decode_contig(self, input_ids, positions, k_caches, v_caches, slots, kv_lens, reduce=lambda t: t):
@@ -104,7 +130,7 @@ class ErgoServingDecoder(nn.Module):
         x = F.embedding(input_ids, self.embed.weight)[0]                       # [H] F32
         for i, layer in enumerate(self.layers):
             out, k, v = serving_decode_step(
-                layer["attn"], layer["moe"], layer["dense"], layer["norms"], x, positions,
+                layer.attn, layer.moe, layer.dense, layer.norms, x, positions,
                 k_caches[i], v_caches[i], slots, kv_lens, i, self.cfg, reduce)
             x = out.to(self.dtype)
         h = F.rms_norm(x.float(), (self.cfg.hidden_size,), self.norm.float(), self.cfg.rms_norm_eps)
@@ -114,7 +140,7 @@ class ErgoServingDecoder(nn.Module):
         """Prefill one chunk. Returns logits [S, V]."""
         x = F.embedding(input_ids, self.embed.weight)                       # [S, H] F32
         for i, layer in enumerate(self.layers):
-            x = prefill_step(layer["attn"], layer["moe"], layer["dense"], layer["norms"], x, positions,
+            x = prefill_step(layer.attn, layer.moe, layer.dense, layer.norms, x, positions,
                              k_caches[i], v_caches[i], slot_start, i, self.cfg, reduce)
             x = x.to(self.dtype)
         h = F.rms_norm(x.float(), (self.cfg.hidden_size,), self.norm.float(), self.cfg.rms_norm_eps)
@@ -129,13 +155,13 @@ class ErgoServingDecoder(nn.Module):
         for i, layer in enumerate(self.layers):
             is_local = self.cfg.is_local_layer(i)
             attn_in = F.rms_norm(x.float(), (self.cfg.hidden_size,),
-                                  layer["norms"]["attention_norm"].float(), self.cfg.rms_norm_eps).to(self.dtype)
+                                  layer.norms["attention_norm"].float(), self.cfg.rms_norm_eps).to(self.dtype)
             k_prev = gather_kv(k_caches[i], block_table, prev_lens, self.page_size)[0]   # [S_prev, 128]
             v_prev = gather_kv(v_caches[i], block_table, prev_lens, self.page_size)[0]
-            qkv = F.linear(attn_in, layer["attn"]["wqkv"])                     # [3*d]
+            qkv = F.linear(attn_in, layer.attn["wqkv"])                     # [3*d]
             q, k, v = qkv.split((HEAD_DIM, HEAD_DIM, HEAD_DIM))
-            q = F.rms_norm(q.float(), (HEAD_DIM,), layer["attn"]["q_norm"].float(), self.cfg.rms_norm_eps).to(self.dtype)
-            k = F.rms_norm(k.float(), (HEAD_DIM,), layer["attn"]["k_norm"].float(), self.cfg.rms_norm_eps).to(self.dtype)
+            q = F.rms_norm(q.float(), (HEAD_DIM,), layer.attn["q_norm"].float(), self.cfg.rms_norm_eps).to(self.dtype)
+            k = F.rms_norm(k.float(), (HEAD_DIM,), layer.attn["k_norm"].float(), self.cfg.rms_norm_eps).to(self.dtype)
             if is_local:
                 from .ergo_rank_decode import _rope_table
                 cos, sin = _rope_table(int(positions.item()), self.cfg)
@@ -147,29 +173,29 @@ class ErgoServingDecoder(nn.Module):
             k_all = torch.cat([k_prev, k.unsqueeze(0)], dim=0).unsqueeze(0)    # [1, S, 128]
             v_all = torch.cat([v_prev, v.unsqueeze(0)], dim=0).unsqueeze(0)
             from .ergo_rank_decode import rank_decode_attention
-            attn_partial = rank_decode_attention(layer["attn"], attn_in, int(positions.item()),
+            attn_partial = rank_decode_attention(layer.attn, attn_in, int(positions.item()),
                                                  k_all[0], v_all[0], int(context_lens.item()), self.cfg, is_local)
             attn_full = reduce(attn_partial)
-            h = _residual_gate(attn_full, x, layer["norms"]["post_attention_norm"],
-                               layer["norms"]["post_attention_residual"], self.cfg)
-            ffn_in = F.rms_norm(h.float(), (self.cfg.hidden_size,), layer["norms"]["ffn_norm"].float(),
+            h = _residual_gate(attn_full, x, layer.norms["post_attention_norm"],
+                               layer.norms["post_attention_residual"], self.cfg)
+            ffn_in = F.rms_norm(h.float(), (self.cfg.hidden_size,), layer.norms["ffn_norm"].float(),
                                 self.cfg.rms_norm_eps).to(self.dtype)
-            if layer["moe"] is not None:
-                routed, shared, w, idx = rank_decode_moe(layer["moe"], ffn_in, self.cfg)
+            if layer.moe is not None:
+                routed, shared, w, idx = rank_decode_moe(layer.moe, ffn_in, self.cfg)
                 routed_full = reduce(routed)
                 shared_full = reduce(shared)
                 routed_normed = F.rms_norm(routed_full.float(), (self.cfg.hidden_size,), None, self.cfg.rms_norm_eps)
-                exp_scales = layer["moe"]["expert_output_norm_scale"][idx[0]].float()
+                exp_scales = layer.moe["expert_output_norm_scale"][idx[0]].float()
                 routed_out = torch.sum(w[0].unsqueeze(-1) * routed_normed * exp_scales, dim=0)
                 shared_out = F.rms_norm(shared_full.float(), (self.cfg.hidden_size,),
-                                        layer["moe"]["shared_norm"].float(), self.cfg.rms_norm_eps)
+                                        layer.moe["shared_norm"].float(), self.cfg.rms_norm_eps)
                 ffn_out = (routed_out + shared_out).to(self.dtype)
             else:
-                u = F.relu(F.linear(ffn_in, layer["dense"]["up"]).float()).square().to(self.dtype)
-                ffn_partial = F.linear(u, layer["dense"]["down"]).float()
+                u = F.relu(F.linear(ffn_in, layer.dense["up"]).float()).square().to(self.dtype)
+                ffn_partial = F.linear(u, layer.dense["down"]).float()
                 ffn_out = reduce(ffn_partial).to(self.dtype)
-            x = _residual_gate(ffn_out, h, layer["norms"]["post_ffn_norm"],
-                               layer["norms"]["post_ffn_residual"], self.cfg)
+            x = _residual_gate(ffn_out, h, layer.norms["post_ffn_norm"],
+                               layer.norms["post_ffn_residual"], self.cfg)
         h = F.rms_norm(x.float(), (self.cfg.hidden_size,), self.norm.float(), self.cfg.rms_norm_eps)
         return F.linear(h.to(self.dtype), self.head)
 
@@ -183,8 +209,8 @@ class ErgoServingDecoder(nn.Module):
         if reduce is None:
             reduce = lambda t: t  # noqa: E731
         from ..engine.sampler import sample
-        k_caches = [layer["k_cache"] for layer in self.layers]
-        v_caches = [layer["v_cache"] for layer in self.layers]
+        k_caches = [layer.k_cache for layer in self.layers]
+        v_caches = [layer.v_cache for layer in self.layers]
         logits = self.forward_decode_paged(input_ids, positions, block_table, context_lens, slot_mapping,
                                            k_caches, v_caches, reduce)          # [V]
         out = sample(logits.unsqueeze(0).float(), temperature, top_p, top_k, min_p, noise, bitmask, penalties)
@@ -203,8 +229,8 @@ class ErgoServingDecoder(nn.Module):
         S = input_ids.shape[0]
         x = F.embedding(input_ids, self.embed.weight)                      # [S, H] F32
         for i, layer in enumerate(self.layers):
-            x = prefill_step(layer["attn"], layer["moe"], layer["dense"], layer["norms"], x, positions,
-                             layer["k_cache"], layer["v_cache"], 0, i, self.cfg, reduce)
+            x = prefill_step(layer.attn, layer.moe, layer.dense, layer.norms, x, positions,
+                             layer.k_cache, layer.v_cache, 0, i, self.cfg, reduce)
             x = x.to(self.dtype)
         h = F.rms_norm(x.float(), (self.cfg.hidden_size,), self.norm.float(), self.cfg.rms_norm_eps)
         logits = F.linear(h.to(self.dtype), self.head)                      # [S, V]
