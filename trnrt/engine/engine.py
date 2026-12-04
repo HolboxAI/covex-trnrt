@@ -409,13 +409,13 @@ class LLMEngine:
         )
         # The scheduler (engine/scheduler.py) runs the served prefix-cache rules for a recurrent model: a hit resumes from
         # the deepest state checkpoint at or below it, checkpoints are written inside prefill chunks and at every page
-        # boundary in decode, and a checkpoint a newer one dominates is freed when its path is released.
-        if self.runner.state is None:
-            raise ValueError("TrnRT serves models with linear-attention layers: this model has no recurrent state")
+        # boundary in decode, and a checkpoint a newer one dominates is freed when its path is released. A KV-only model
+        # (no linear-attention layers, e.g. Ergo) has no state pool: its prefix cache rides KV pages alone.
         self.scheduler = Scheduler(scfg, self.pool, self.radix, draft_fn=self._propose if cfg.spec_method else None)
-        self.scheduler.states = self.runner.state  # checkpoint rows of the state pool back the radix nodes
+        if self.runner.state is not None:
+            self.scheduler.states = self.runner.state  # checkpoint rows of the state pool back the radix nodes
+            self.radix.free_ckpt = self.runner.state.free_ckpt
         self.scheduler.on_preempt = self.runner.release_slot
-        self.radix.free_ckpt = self.runner.state.free_ckpt
         # Host memory under the radix cache (engine/host_cache.py), per rank: host_cache_ckpt_frac of it for state
         # checkpoints, the rest for KV pages. Evicted pages and checkpoints go there (a checkpoint on a running request's
         # path too, when no row is free), and a later hit copies them back.
@@ -424,8 +424,9 @@ class LLMEngine:
             from .host_cache import HostTier
 
             page_bytes = self.runner.kv_page_bytes()
+            state_bytes = self.runner.state.bytes_per_row() if self.runner.state is not None else 0
             ckpts, pages = host_tier_split(
-                cfg.host_cache_gb * 2**30, self.runner.state.bytes_per_row(), page_bytes, cfg.host_cache_ckpt_frac
+                cfg.host_cache_gb * 2**30, state_bytes, page_bytes, cfg.host_cache_ckpt_frac
             )
             if not page_bytes:
                 pages = cfg.max_num_seqs * cfg.max_pages_per_seq
