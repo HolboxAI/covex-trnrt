@@ -28,7 +28,7 @@ class ErgoLayer:
     """One rank's per-layer shard + replicated norms, with the attributes the engine inspects
     (model_runner._piecewise reads `.moe_blob` and `.moe`)."""
 
-    __slots__ = ("attn", "moe", "dense", "norms", "moe_blob", "k_cache", "v_cache")
+    __slots__ = ("attn", "moe", "dense", "norms", "moe_blob", "moe_packed", "k_cache", "v_cache")
 
     def __init__(self, attn, moe, dense, norms):
         self.attn = attn
@@ -36,6 +36,7 @@ class ErgoLayer:
         self.dense = dense        # dense shard dict (truthy) or None (MoE layer)
         self.norms = norms
         self.moe_blob = False     # no packed expert blob; MXFP4 dequants in-graph
+        self.moe_packed = None    # NKI kernel's packed buffers (up_u8/up_sc/dn_u8/dn_sc)
         self.k_cache = None
         self.v_cache = None
 
@@ -80,6 +81,12 @@ class ErgoServingDecoder(nn.Module):
             ))
         self.nkv = 1                       # 1 KV head per rank at TP=64
         self.window = cfg.local_attention_window   # sliding window for local layers
+        # Pack the MoE shards into the NKI kernel's tile format, once (shared across layers).
+        from ..kernels.ergo_moe_mxfp4 import pack_rank_mxfp4_weights, prepare_nki_tables
+        self.moe_tables = prepare_nki_tables()
+        for layer in self.layers:
+            if layer.moe is not None:
+                layer.moe_packed = pack_rank_mxfp4_weights(layer.moe)
 
     # ---- cache contract (mirrors DecoderForCausalLM) ----
     def kv_layers(self):
