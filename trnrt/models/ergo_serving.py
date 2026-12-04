@@ -190,3 +190,25 @@ class ErgoServingDecoder(nn.Module):
         out = sample(logits.unsqueeze(0).float(), temperature, top_p, top_k, min_p, noise, bitmask, penalties)
         board.index_put_((write_slot,), out[:, 0])
         return out
+
+    def forward_prefill(self, input_ids, positions, block_table, slot_mapping, last_index,
+                        temperature, top_p, top_k, min_p, noise, board, write_slot,
+                        bitmask=None, penalties=None, swa_table=None, swa_first=None,
+                        plp_targets=None, state_slot=None, ngram_ids=None, reduce=None):
+        """The engine's full prefill signature (whole, single chunk). Embeds the sequence, runs
+        prefill_step per layer, then samples only the token at last_index. reduce = TP AllReduce."""
+        if reduce is None:
+            reduce = lambda t: t  # noqa: E731
+        from ..engine.sampler import sample
+        S = input_ids.shape[0]
+        x = F.embedding(input_ids, self.embed.weight)                      # [S, H] F32
+        for i, layer in enumerate(self.layers):
+            x = prefill_step(layer["attn"], layer["moe"], layer["dense"], layer["norms"], x, positions,
+                             layer["k_cache"], layer["v_cache"], 0, i, self.cfg, reduce)
+            x = x.to(self.dtype)
+        h = F.rms_norm(x.float(), (self.cfg.hidden_size,), self.norm.float(), self.cfg.rms_norm_eps)
+        logits = F.linear(h.to(self.dtype), self.head)                      # [S, V]
+        out = sample(logits[last_index].reshape(1, -1).float(), temperature, top_p, top_k, min_p, noise,
+                     bitmask, penalties)
+        board.index_put_((write_slot,), out[:, 0])
+        return out
